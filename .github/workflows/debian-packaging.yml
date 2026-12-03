@@ -22,7 +22,7 @@ jobs:
           fetch-depth: 0
       - run: |
           sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2 update
-          sudo apt-get install -y debhelper cmake ninja-build qt6-base-dev pkgconf
+          sudo apt-get install -y build-essential debhelper cmake ninja-build qt6-base-dev pkgconf
           DEB_BUILD_OPTIONS=parallel=4 debian/build-deb
           sudo apt-get install -y ./debs/*.deb
       - name: Verify installed CMake packages
