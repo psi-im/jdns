@@ -96,3 +96,36 @@ jobs:
         with:
           name: windows-qt${{ matrix.qt }}-test-logs
           path: build/Testing/Temporary/*.log
+
+  macos:
+    name: macOS Intel / Qt 6
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.12.0'
+          cache: true
+      - name: Configure
+        run: >-
+          cmake -S . -B build -G Ninja
+          -D BUILD_SHARED_LIBS=OFF
+          -D BUILD_QJDNS=ON
+          -D JDNS_BUILD_TESTS=ON
+          -D BUILD_JDNS_TOOL=OFF
+          -D JDNS_QT_MAJOR_VERSION=6
+          -D JDNS_ENABLE_INSTALL=ON
+          -D CMAKE_INSTALL_PREFIX=${{ github.workspace }}/stage
+          -D CMAKE_BUILD_TYPE=Debug
+      - name: Build and test
+        run: |
+          cmake --build build --parallel 3
+          ctest --test-dir build --output-on-failure --timeout 90
+          cmake --install build
+      - name: Compile README example against the installed package
+        run: |
+          python3 tests/extract_readme_example.py readme-example
+          cmake -S readme-example -B readme-example/build -G Ninja \
+            -DCMAKE_PREFIX_PATH="$PWD/stage" -DQT_DEFAULT_MAJOR_VERSION=6
+          cmake --build readme-example/build --parallel 3
