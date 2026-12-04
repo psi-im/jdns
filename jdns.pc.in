@@ -7,4 +7,5 @@ Name: jdns
 Description: Simple DNS implementation can perform normal DNS queries
 Version: @JDNS_LIB_MAJOR_VERSION@.@JDNS_LIB_MINOR_VERSION@.@JDNS_LIB_PATCH_VERSION@
 Libs: -L${libdir} -ljdns
+Libs.private: @JDNS_PC_PRIVATE_LIBS@
 Cflags: -I${includedir}

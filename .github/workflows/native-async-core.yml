@@ -5,28 +5,58 @@ on:
 
 jobs:
   core:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-24.04]
         compiler: [gcc, clang]
         build: [Debug, Release]
+        shared: ['OFF']
+        include:
+          - os: macos-15-intel
+            compiler: clang
+            build: Debug
+            shared: 'OFF'
+          - os: macos-15-intel
+            compiler: clang
+            build: Release
+            shared: 'ON'
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang
+      - name: Check macOS build tools
+        if: runner.os == 'macOS'
+        run: |
+          command -v ninja || brew install ninja
+          command -v pkg-config || brew install pkgconf
       - name: Configure C-only core and tests
         run: >
           cmake -S . -B build -G Ninja
           -D BUILD_QJDNS=OFF
           -D JDNS_BUILD_TESTS=ON
-          -D JDNS_ENABLE_INSTALL=OFF
+          -D JDNS_ENABLE_INSTALL=${{ runner.os == 'macOS' && 'ON' || 'OFF' }}
+          -D CMAKE_INSTALL_PREFIX=${{ github.workspace }}/stage
+          -D BUILD_SHARED_LIBS=${{ matrix.shared }}
           -D CMAKE_BUILD_TYPE=${{ matrix.build }}
           -D CMAKE_C_COMPILER=${{ matrix.compiler }}
       - name: Build
         run: cmake --build build --parallel 3
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Test installed macOS C library through pkg-config
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --install build
+          export PKG_CONFIG_PATH="$PWD/stage/lib/pkgconfig"
+          export DYLD_LIBRARY_PATH="$PWD/stage/lib"
+          pkg-config --static --libs jdns | grep -q -- '-lresolv'
+          clang tests/native_async.c $(pkg-config --static --cflags --libs jdns) -o installed-native-test
+          ./installed-native-test
 
   sanitizers:
     runs-on: ubuntu-24.04

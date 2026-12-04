@@ -131,6 +131,10 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 if(JDNS_ENABLE_INSTALL AND NOT WIN32)
+    set(JDNS_PC_PRIVATE_LIBS "")
+    if(APPLE)
+        set(JDNS_PC_PRIVATE_LIBS "-lresolv")
+    endif()
     configure_file(jdns.pc.in jdns.pc @ONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/jdns.pc"
         DESTINATION "${LIB_INSTALL_DIR}/pkgconfig")
