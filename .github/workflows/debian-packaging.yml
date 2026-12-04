@@ -1,0 +1,64 @@
+name: Debian packaging
+on:
+  pull_request:
+    paths: ['debian/**', '.github/workflows/debian-packaging.yml']
+  workflow_dispatch:
+  push:
+    tags: ['v3*']
+jobs:
+  ubuntu:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            series: noble
+          - os: ubuntu-26.04
+            series: resolute
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: |
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2 update
+          sudo apt-get install -y build-essential debhelper cmake ninja-build qt6-base-dev pkgconf
+          DEB_BUILD_OPTIONS=parallel=4 debian/build-deb
+          sudo apt-get install -y ./debs/*.deb
+      - name: Verify installed CMake packages
+        run: |
+          mkdir -p consumer
+          cat > consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.19)
+          project(consumer LANGUAGES C CXX)
+          set(QT_DEFAULT_MAJOR_VERSION 6)
+          find_package(JDns 3.1.1 CONFIG REQUIRED)
+          find_package(QJDns 3.1.1 CONFIG REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE JDns::JDns QJDns::QJDns)
+          EOF
+          cat > consumer/main.cpp <<'EOF'
+          #include <QCoreApplication>
+          #include <qjdns.h>
+          int main(int argc, char **argv) {
+              QCoreApplication app(argc, argv);
+              QJDns dns;
+              return 0;
+          }
+          EOF
+          cmake -S consumer -B consumer-build -G Ninja
+          cmake --build consumer-build
+          ./consumer-build/consumer
+      - name: Verify source package
+        run: |
+          debian/prepare-source "$(git describe --tags --abbrev=0 --match 'v[0-9]*')" ${{ matrix.series }} 1 source-debs
+          dpkg-source -x source-debs/*.dsc extracted
+          (cd extracted && dpkg-checkbuilddeps)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: jdns-deb-${{ matrix.os }}
+          path: debs/*.deb
+      - uses: actions/upload-artifact@v6
+        with:
+          name: jdns-source-${{ matrix.series }}
+          path: source-debs/
