@@ -1,6 +1,7 @@
 name: Publish JDNS release
 
 on:
+  create:
   push:
     branches: [master]
     paths:
@@ -9,9 +10,16 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: jdns-release
+  cancel-in-progress: false
+
 jobs:
   validate:
-    if: github.repository == 'psi-im/jdns' && startsWith(github.event.head_commit.message, 'Release JDNS ')
+    if: >-
+      github.repository == 'psi-im/jdns' &&
+      ((github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Release JDNS ')) ||
+       (github.event_name == 'create' && github.event.ref_type == 'branch' && startsWith(github.event.ref, 'release/')))
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -24,6 +32,7 @@ jobs:
         id: version
         shell: bash
         run: |
+          set -euo pipefail
           version=$(python3 - <<'PY'
           import pathlib
           import re
@@ -35,7 +44,15 @@ jobs:
           PY
           )
           subject=$(git log -1 --format=%s)
-          if [[ "$subject" != "Release JDNS $version" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == create ]]; then
+            test "$GITHUB_REF_NAME" = "release/v$version"
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            test "$(git ls-remote origin refs/heads/master | cut -f1)" = "$GITHUB_SHA"
+            test "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" = "$GITHUB_SHA"
+            if git show-ref --verify --quiet "refs/tags/v$version"; then
+              test "$(git rev-list -n1 "v$version")" = "$GITHUB_SHA"
+            fi
+          elif [[ "$subject" != "Release JDNS $version" ]]; then
             echo "::error::Release commit title must match CMake project version: Release JDNS $version"
             exit 1
           fi
@@ -229,11 +246,20 @@ jobs:
             "jdns-$VERSION-windows-mingw-x64-qt6.tar.gz"; do
             test -s "release-assets/$asset"
           done
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --target "$GITHUB_SHA" \
+          git fetch --tags origin
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-list -n1 "$tag")" = "$GITHUB_SHA"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            if [[ "$GITHUB_EVENT_NAME" == create ]]; then
+              echo "::error::Release $tag already exists; refusing overwrite"
+              exit 1
+            fi
+            gh release upload "$tag" release-assets/* --clobber
+          else
+            gh release create "$tag" release-assets/* --target "$GITHUB_SHA" \
               --title "JDNS $VERSION" --generate-notes
           fi
-          gh release upload "$tag" release-assets/* --clobber
           python3 - <<'PY'
           import json, os, subprocess
           version = os.environ["VERSION"]
