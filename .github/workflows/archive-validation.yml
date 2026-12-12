@@ -56,6 +56,27 @@ jobs:
           runuser -u archivebuilder -- sbuild --chroot-mode=unshare --dist=unstable --no-run-lintian "$out/"*.dsc
           lintian "$out/"*.changes > "$out/lintian.log" 2>&1 || true
           cat "$out/lintian.log"
+      - name: Normalize sbuild log filenames for artifact upload
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/archive-debian"
+          if [[ -d "$out" ]]; then
+            # sbuild uses ISO timestamps with colons, disallowed by upload-artifact.
+            # Dereference log symlinks before renaming their targets.
+            shopt -s nullglob
+            for log in "$out"/*.build; do
+              if [[ -L "$log" && -f "$log" ]]; then
+                cp -L -- "$log" "$log.copy"
+                mv -f -- "$log.copy" "$log"
+              fi
+            done
+            for log in "$out"/*:*; do
+              name=${log##*/}
+              mv -- "$log" "$out/${name//:/-}"
+            done
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
