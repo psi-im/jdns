@@ -5,7 +5,7 @@ packaging, not a claim that JDNS 3 has been accepted into their archives.
 
 - Debian: keep the existing source-package name `libjdns` and introduce
   ABI-major-3 runtime packages. The existing Qt 6 packaging is used for
-  the initial binary build. Before archive upload, agree on Qt 5 reverse
+  the release-tag quilt source package check in Sid. Before archive upload, agree on Qt 5 reverse
   dependencies and whether Qt 5 packages must be kept.
 - Fedora: keep the existing source-package name `jdns`, Qt 5 runtime,
   development, tools and documentation subpackages. Add Qt 6 runtime and
@@ -14,7 +14,7 @@ packaging, not a claim that JDNS 3 has been accepted into their archives.
   must use the same installed C core. Coordinate the new SONAME with the
   existing maintainer and rebuild reverse dependencies.
 - Validate an immutable release source package with sbuild and a release
-  SRPM with mock; the initial container builds do not replace these checks.
+  SRPM with mock; the container builds do not replace these checks.
 - Audit copyright notices and the complete license inventory. Review
   multiarch, the Debian package transition, symbols/shlibs, lintian and
   rpmlint reports before submitting.
