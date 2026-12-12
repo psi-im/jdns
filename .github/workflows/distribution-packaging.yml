@@ -1,0 +1,80 @@
+name: Distribution packaging
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'debian/**'
+      - 'packaging/**'
+      - '.github/workflows/distribution-packaging.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'debian/**'
+      - 'packaging/**'
+      - '.github/workflows/distribution-packaging.yml'
+permissions:
+  contents: read
+jobs:
+  debian:
+    runs-on: ubuntu-24.04
+    container: debian:sid
+    steps:
+      - name: Bootstrap build environment
+        run: |
+          apt-get update
+          apt-get install -y git ca-certificates build-essential devscripts equivs lintian cmake pkgconf
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build and inspect packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mk-build-deps --install --remove --tool 'apt-get -y --no-install-recommends' debian/control
+          bash debian/build-deb HEAD "$RUNNER_TEMP/debs"
+          lintian "$RUNNER_TEMP/debs/"*.deb > "$RUNNER_TEMP/debs/lintian.log" 2>&1 || true
+          cat "$RUNNER_TEMP/debs/lintian.log"
+          apt-get install -y "$RUNNER_TEMP/debs/"*.deb
+          sh debian/tests/installed-consumer 6
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debian-sid
+          path: ${{ runner.temp }}/debs/
+  fedora:
+    runs-on: ubuntu-24.04
+    container: fedora:rawhide
+    steps:
+      - name: Bootstrap RPM environment
+        run: dnf -y install git tar gzip rpm-build rpmdevtools rpmlint dnf-plugins-core redhat-rpm-config
+      - uses: actions/checkout@v5
+      - name: Build and inspect packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          spec=packaging/fedora/jdns.spec
+          version=$(rpmspec -q --srpm --qf '%{version}' "$spec")
+          mkdir -p "$RUNNER_TEMP/rpms/SOURCES"
+          git archive --format=tar.gz --prefix="jdns-$version/" HEAD > "$RUNNER_TEMP/rpms/SOURCES/jdns-$version.tar.gz"
+          dnf -y builddep "$spec"
+          rpmbuild -ba --define "_topdir $RUNNER_TEMP/rpms" "$spec"
+          rpmlint "$RUNNER_TEMP/rpms"/RPMS/*/*.rpm "$RUNNER_TEMP/rpms"/SRPMS/*.rpm > "$RUNNER_TEMP/rpms/rpmlint.log" 2>&1 || true
+          cat "$RUNNER_TEMP/rpms/rpmlint.log"
+          packages=()
+          for rpm in "$RUNNER_TEMP/rpms"/RPMS/*/*.rpm; do
+            case "$rpm" in *-debuginfo-*|*-debugsource-*) continue ;; esac
+            packages+=("$rpm")
+          done
+          dnf -y install "${packages[@]}"
+          sh debian/tests/installed-consumer 5
+          sh debian/tests/installed-consumer 6
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fedora-rawhide
+          path: |
+            ${{ runner.temp }}/rpms/RPMS/
+            ${{ runner.temp }}/rpms/SRPMS/
+            ${{ runner.temp }}/rpms/rpmlint.log
