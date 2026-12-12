@@ -158,3 +158,7 @@ ctest --test-dir build-qt5 --output-on-failure --timeout 120
 %{_libdir}/libqjdns-qt6.so
 %{_libdir}/cmake/qjdns-qt6/
 %{_libdir}/pkgconfig/qjdns-qt6.pc
+
+%changelog
+* Sat Dec 12 2026 JDNS maintainers <rion4ik@gmail.com> - 3.1.4-1
+- Prepare the ABI 3 update and Qt 6 packages.
