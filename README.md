@@ -31,6 +31,31 @@ search-domain expansion and selection between unicast DNS and `.local` mDNS.
 separate, session-oriented design is discussed in
 [docs/rfc8765-readiness.md](docs/rfc8765-readiness.md).
 
+## Install
+
+### Ubuntu (PPA)
+
+Packages are available from the [Psi+ libraries PPA](https://launchpad.net/~psi-plus/+archive/ubuntu/libs) for supported Ubuntu releases and architectures. Check the PPA page for availability on your Ubuntu release. The PPA provides Qt 6 builds; for Qt 5 or other operating systems, use the appropriate distribution packages (if available) or build from source.
+
+```sh
+sudo add-apt-repository ppa:psi-plus/libs
+sudo apt update
+sudo apt install libqjdns-qt6-dev
+```
+
+This installs the Qt 6 wrapper development files and pulls in the C library
+development package and the matching runtime libraries. For C-only development,
+install `libjdns-dev` instead. For runtime-only installations, use `libjdns3`
+and, for Qt 6 applications, `libqjdns-qt6-3`. The optional command-line utility
+is available as the `jdns` package.
+
+### Other platforms
+
+Use your distribution's packages if they provide the required JDNS version, or
+download a release from [GitHub Releases](https://github.com/psi-im/jdns/releases)
+and build it as described below. Do not add the Ubuntu PPA to Debian or unrelated
+Linux distributions.
+
 ## Build
 
 CMake 3.19 or newer is required. The following builds the C library, Qt 6
