@@ -24,3 +24,20 @@ packaging, not a claim that JDNS 3 has been accepted into their archives.
 Use `debian/prepare-source` with an immutable release tag for Debian source
 packages. Run `sh debian/tests/installed-consumer 6` for an installed Qt 6
 package and pass 5 for Qt 5.
+
+## Clean archive validation
+
+The **Archive validation** workflow builds a Debian quilt source package using
+`sbuild --chroot-mode=unshare` (unstable) and rebuilds a release-tag SRPM
+using `mock -r fedora-rawhide-x86_64`. These jobs are separate from ordinary
+binary package and SDK checks. Run manually when preparing a submission;
+changes to the workflow itself also trigger a check on same-repository PRs.
+They use disposable hosted runners with nested build environment privileges.
+
+Download the validation artifacts for the source package checksums, release tag,
+build outputs, lint reports and the Debian source file/license inventories.
+The licensecheck report is a review aid, not a substitute for manually
+checking copyright, license exceptions and the contents of vendored trees.
+The generated source archives and successful clean builds do not themselves
+constitute acceptance into the distributions. Autopkgtest and repeat-build
+comparison remain separate validation steps.
