@@ -32,11 +32,16 @@ jobs:
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           mk-build-deps --install --remove --tool 'apt-get -y --no-install-recommends' debian/control
-          bash debian/build-deb HEAD "$RUNNER_TEMP/debs"
-          lintian "$RUNNER_TEMP/debs/"*.deb > "$RUNNER_TEMP/debs/lintian.log" 2>&1 || true
-          cat "$RUNNER_TEMP/debs/lintian.log"
-          apt-get install -y "$RUNNER_TEMP/debs/"*.deb
+          tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*')
+          out="$RUNNER_TEMP/debs"
+          bash debian/prepare-source "$tag" unstable 1 "$out"
+          dpkg-source -x "$out/"*.dsc "$out/source"
+          (cd "$out/source" && dpkg-buildpackage -b -us -uc)
+          lintian "$out/"*.changes > "$out/lintian.log" 2>&1 || true
+          cat "$out/lintian.log"
+          apt-get install -y "$out"/libjdns3_*.deb "$out"/libjdns-dev_*.deb "$out"/libqjdns-qt6-3_*.deb "$out"/libqjdns-qt6-dev_*.deb "$out"/jdns_*.deb
           sh debian/tests/installed-consumer 6
+          rm -rf "$out/source"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -62,6 +67,8 @@ jobs:
           rpmbuild -ba --define "_topdir $RUNNER_TEMP/rpms" "$spec"
           rpmlint "$RUNNER_TEMP/rpms"/RPMS/*/*.rpm "$RUNNER_TEMP/rpms"/SRPMS/*.rpm > "$RUNNER_TEMP/rpms/rpmlint.log" 2>&1 || true
           cat "$RUNNER_TEMP/rpms/rpmlint.log"
+          mkdir -p "$RUNNER_TEMP/fedora-artifacts"
+          cp -a "$RUNNER_TEMP/rpms/RPMS" "$RUNNER_TEMP/rpms/SRPMS" "$RUNNER_TEMP/rpms/rpmlint.log" "$RUNNER_TEMP/fedora-artifacts/"
           packages=()
           for rpm in "$RUNNER_TEMP/rpms"/RPMS/*/*.rpm; do
             case "$rpm" in *-debuginfo-*|*-debugsource-*) continue ;; esac
@@ -74,7 +81,4 @@ jobs:
         if: always()
         with:
           name: fedora-rawhide
-          path: |
-            ${{ runner.temp }}/rpms/RPMS/
-            ${{ runner.temp }}/rpms/SRPMS/
-            ${{ runner.temp }}/rpms/rpmlint.log
+          path: ${{ runner.temp }}/fedora-artifacts/
