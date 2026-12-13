@@ -71,6 +71,28 @@ jobs:
           cmake --build build --parallel
           cmake --install build
 
+      - name: Identify Java for Gradle cache
+        id: gradle-cache-jdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          version=$(java -version 2>&1 | sha256sum | cut -c1-16)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Cache portable Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+            !~/.gradle/caches/modules-2/**/*.lock
+            !~/.gradle/caches/modules-2/**/gc.properties
+            !~/.gradle/wrapper/dists/**/*.lck
+            !~/.gradle/wrapper/dists/**/*.part
+          key: gradle-deps-v3-${{ runner.os }}-${{ runner.arch }}-jdk${{ steps.gradle-cache-jdk.outputs.version }}-qt${{ env.QT_VERSION }}-dns-smoke-debug-${{ hashFiles('.github/workflows/android-dns-runtime.yml') }}
+          restore-keys: |
+            gradle-deps-v3-${{ runner.os }}-${{ runner.arch }}-jdk${{ steps.gradle-cache-jdk.outputs.version }}-qt${{ env.QT_VERSION }}-dns-smoke-debug-
+
       - name: Build DNS smoke APK
         shell: bash
         env:
