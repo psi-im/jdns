@@ -35,29 +35,22 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
 
-      - name: Set up Android NDK
-        id: setup-ndk
-        uses: nttld/setup-ndk@v1
+      - name: Set up shared Android build environment
+        uses: Ri0n/ci-toolkit/actions/setup-android@a43e14c3febeda4de0c9a9abb78e1ca54f415e72
         with:
+          qt-version: ${{ env.QT_VERSION }}
+          qt-modules: ''
+          android-abis: x86_64
+          shell-abi: x86_64
           ndk-version: ${{ env.ANDROID_NDK_VERSION }}
-
-      - name: Install Qt
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: ${{ env.QT_VERSION }}
-          target: android
-          arch: android_x86_64
-          cache: true
+          accept-sdk-licenses: 'yes'
 
       - name: Build and install QJDns
-        shell: bash
-        env:
-          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        shell: ci-android {0}
         run: |
           set -euo pipefail
           qt_cmake=$(find "$QT_ROOT_DIR" -type f -name qt-cmake -print -quit)
           test -n "$qt_cmake"
-          chmod +x "$qt_cmake"
           "$qt_cmake" -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_INSTALL_PREFIX="$PWD/sdk" \
@@ -73,7 +66,7 @@ jobs:
 
       - name: Identify Java for Gradle cache
         id: gradle-cache-jdk
-        shell: bash
+        shell: ci-android {0}
         run: |
           set -euo pipefail
           java -version
@@ -94,9 +87,7 @@ jobs:
             gradle-deps-v3-${{ runner.os }}-${{ runner.arch }}-jdk${{ steps.gradle-cache-jdk.outputs.version }}-qt${{ env.QT_VERSION }}-dns-smoke-debug-
 
       - name: Build DNS smoke APK
-        shell: bash
-        env:
-          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        shell: ci-android {0}
         run: |
           set -euo pipefail
           smoke_src="$RUNNER_TEMP/jdns-dns-smoke"

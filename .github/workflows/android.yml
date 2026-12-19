@@ -147,29 +147,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Android NDK
-        id: setup-ndk
-        uses: nttld/setup-ndk@v1
+      - name: Set up shared Android build environment
+        uses: Ri0n/ci-toolkit/actions/setup-android@a43e14c3febeda4de0c9a9abb78e1ca54f415e72
         with:
+          qt-version: ${{ env.QT_VERSION }}
+          qt-modules: ''
+          android-abis: ${{ matrix.abi }}
+          shell-abi: ${{ matrix.abi }}
           ndk-version: ${{ env.ANDROID_NDK_VERSION }}
-
-      - name: Install Qt
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: ${{ env.QT_VERSION }}
-          target: android
-          arch: ${{ matrix.qt_arch }}
-          cache: true
+          accept-sdk-licenses: 'yes'
 
       - name: Configure
-        shell: bash
-        env:
-          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        shell: ci-android {0}
         run: |
           set -euo pipefail
           qt_cmake=$(find "$QT_ROOT_DIR" -type f -name qt-cmake -print -quit)
           test -n "$qt_cmake"
-          chmod +x "$qt_cmake"
           "$qt_cmake" -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_INSTALL_PREFIX="$PWD/sdk" \
@@ -184,7 +177,7 @@ jobs:
             -DMULTI_QT=OFF
 
       - name: Build and install
-        shell: bash
+        shell: ci-android {0}
         run: |
           set -euo pipefail
           cmake --build build --parallel
@@ -195,7 +188,7 @@ jobs:
           test -f sdk/lib/cmake/qjdns/QJDnsConfig.cmake
 
       - name: Compile installed CMake consumer
-        shell: bash
+        shell: ci-android {0}
         run: |
           set -euo pipefail
           mkdir consumer
