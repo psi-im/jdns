@@ -1,0 +1,132 @@
+name: Archive validation
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/archive-validation.yml'
+permissions:
+  contents: read
+jobs:
+  debian:
+    # Nested build environments require privileges on the disposable hosted runner.
+    # Do not run this workflow for fork pull requests.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: debian:sid
+      options: --privileged
+    steps:
+      - name: Install archive validation tools
+        run: |
+          apt-get update
+          apt-get install -y git ca-certificates dpkg-dev devscripts debhelper sbuild mmdebstrap uidmap zstd lintian licensecheck passwd util-linux
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare release source package and license inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*')
+          out="$RUNNER_TEMP/archive-debian"
+          bash debian/prepare-source "$tag" unstable 1 "$out"
+          source=$(mktemp -d)
+          dpkg-source -x "$out/"*.dsc "$source/tree"
+          (
+            cd "$source/tree"
+            find . -type f -print | LC_ALL=C sort > "$out/source-files.txt"
+            licensecheck --recursive --copyright --machine --lines 0 . > "$out/license-inventory.tsv"
+          )
+          rm -rf "$source"
+          test -s "$out/license-inventory.tsv"
+          cut -f2 "$out/license-inventory.tsv" | LC_ALL=C sort | uniq -c
+          printf '%s\n' "$tag" > "$out/release-tag.txt"
+          (cd "$out" && sha256sum *.orig.tar.gz *.debian.tar.* *.dsc > source-sha256.txt)
+      - name: Build in clean Debian unstable chroot
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/archive-debian"
+          useradd -m -s /bin/bash archivebuilder
+          chown -R archivebuilder:archivebuilder "$out"
+          cd "$out"
+          runuser -u archivebuilder -- sbuild --chroot-mode=unshare --dist=unstable --no-run-lintian "$out/"*.dsc
+          lintian "$out/"*.changes > "$out/lintian.log" 2>&1 || true
+          cat "$out/lintian.log"
+      - name: Normalize sbuild log filenames for artifact upload
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/archive-debian"
+          if [[ -d "$out" ]]; then
+            # sbuild uses ISO timestamps with colons, disallowed by upload-artifact.
+            # Dereference log symlinks before renaming their targets.
+            shopt -s nullglob
+            for log in "$out"/*.build; do
+              if [[ -L "$log" && -f "$log" ]]; then
+                cp -L -- "$log" "$log.copy"
+                mv -f -- "$log.copy" "$log"
+              fi
+            done
+            for log in "$out"/*:*; do
+              name=${log##*/}
+              mv -- "$log" "$out/${name//:/-}"
+            done
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debian-archive-validation
+          path: ${{ runner.temp }}/archive-debian/
+  fedora:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: fedora:rawhide
+      options: --privileged
+    steps:
+      - name: Install archive validation tools
+        run: dnf -y install git tar gzip rpm-build rpmdevtools redhat-rpm-config cmake-rpm-macros mock mock-core-configs rpmlint shadow-utils util-linux
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Create release SRPM
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          spec=packaging/fedora/jdns.spec
+          version=$(rpmspec -q --srpm --qf '%{version}' "$spec")
+          tag="v$version"
+          git rev-parse --verify "refs/tags/$tag^{commit}"
+          out="$RUNNER_TEMP/archive-fedora"
+          top=$(mktemp -d)
+          mkdir -p "$out" "$top/SOURCES"
+          git archive --format=tar.gz --prefix="jdns-$version/" "$tag" > "$top/SOURCES/jdns-$version.tar.gz"
+          rpmbuild -bs --nodeps --define "_topdir $top" "$spec"
+          cp "$top/SRPMS/"*.src.rpm "$out/"
+          printf '%s\n' "$tag" > "$out/release-tag.txt"
+          (cd "$out" && sha256sum *.src.rpm > source-sha256.txt)
+          rm -rf "$top"
+      - name: Rebuild SRPM in clean Fedora Rawhide buildroot
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/archive-fedora"
+          useradd -m -s /bin/bash -G mock archivebuilder
+          mkdir -p "$out/results"
+          chown -R archivebuilder:archivebuilder "$out"
+          runuser -u archivebuilder -- mock -r fedora-rawhide-x86_64 --isolation=simple --resultdir "$out/results" --rebuild "$out/"*.src.rpm
+          rpmlint "$out/results/"*.rpm > "$out/rpmlint.log" 2>&1 || true
+          cat "$out/rpmlint.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fedora-archive-validation
+          path: ${{ runner.temp }}/archive-fedora/
