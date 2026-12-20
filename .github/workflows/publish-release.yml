@@ -146,25 +146,21 @@ jobs:
             qt_arch: android_x86_64
     steps:
       - uses: actions/checkout@v4
-      - uses: nttld/setup-ndk@v1
-        id: ndk
+      - name: Set up shared Android build environment
+        uses: Ri0n/ci-toolkit/actions/setup-android@a43e14c3febeda4de0c9a9abb78e1ca54f415e72
         with:
+          qt-version: 6.11.2
+          qt-modules: ''
+          android-abis: ${{ matrix.abi }}
+          shell-abi: ${{ matrix.abi }}
           ndk-version: r27c
-      - uses: jurplel/install-qt-action@v4
-        with:
-          version: 6.11.2
-          target: android
-          arch: ${{ matrix.qt_arch }}
-          cache: true
+          accept-sdk-licenses: 'yes'
       - name: Build and install Android SDK
-        shell: bash
-        env:
-          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        shell: ci-android {0}
         run: |
           set -euo pipefail
           qt_cmake=$(find "$QT_ROOT_DIR" -type f -name qt-cmake -print -quit)
           test -n "$qt_cmake"
-          chmod +x "$qt_cmake"
           "$qt_cmake" -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/stage" \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DANDROID_PLATFORM=android-28 \
