@@ -447,9 +447,15 @@ private slots:
         auto *request = dns->query("example.org", QJDns::A);
         QSignalSpy results(request, &QJDnsSharedRequest::resultsReady);
         QTRY_COMPARE(io.count(), 1);
+        QSignalSpy stopped(dns.get(), &QJDns::shutdownFinished);
+        dns->shutdown();
         dns->shutdown();
         QTRY_COMPARE(results.count(), 1);
         QCOMPARE(request->error(), QJDnsSharedRequest::ErrorNoNet);
+        QTRY_COMPARE(stopped.count(), 1);
+        dns->shutdown();
+        QCoreApplication::processEvents();
+        QCOMPARE(stopped.count(), 1);
     }
 
     void legacySharedRequestStillReportsAndCancels()

@@ -987,6 +987,8 @@ bool QJDns::init(Mode mode, const QHostAddress &address)
 
 void QJDns::shutdown()
 {
+    if(!d->sess || d->shutting_down)
+        return;
     d->shutting_down = true;
     d->pending_wait = false;
     d->complete_shutdown = false;

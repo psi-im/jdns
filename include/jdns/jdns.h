@@ -594,7 +594,10 @@ JDNS_EXPORT int jdns_init_multicast(jdns_session_t *s, const jdns_datagram_callb
                                     const jdns_address_t *addr, int port, const jdns_address_t *maddr);
 
 /**
- * @param s session
+ * @brief Begin orderly shutdown. Calling this again has no effect.
+ * @param s Initialized session.
+ * @note New queries and publications are rejected during shutdown.
+ * Continue stepping until JDNS_EVENT_SHUTDOWN, then delete the session.
  */
 JDNS_EXPORT void jdns_shutdown(jdns_session_t *s);
 
@@ -636,7 +639,7 @@ JDNS_EXPORT void jdns_cancel_query(jdns_session_t *s, int id);
  * @param s session
  * @param mode JDNS_PUBLISH shared or unique
  * @param rec the record data
- * @return id of this operation
+ * @return Operation ID, or -1 for a missing record or invalid session.
  */
 JDNS_EXPORT int jdns_publish(jdns_session_t *s, int mode, const jdns_rr_t *rec);
 

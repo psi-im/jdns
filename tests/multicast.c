@@ -258,6 +258,31 @@ static void query_reuse_cancel_and_probe(void)
     jdns_session_delete(s);
     assert(f.unbinds == 1);
 }
+static void shutdown_with_publication(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_rr_t *rr = new_ptr_record();
+    int id = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    jdns_event_t *event;
+    pump(s, &f, 5);
+    jdns_shutdown(s);
+    assert(jdns_query(s, rr->owner, rr->type) == -1);
+    assert(jdns_publish(s, JDNS_PUBLISH_SHARED, rr) == -1);
+    jdns_step(s);
+    // A callback may still retire its handle after goodbyes were sent.
+    jdns_update_publish(s, id, rr);
+    jdns_cancel_publish(s, id);
+    jdns_shutdown(s);
+    jdns_step(s);
+    event = next_event(s);
+    assert(event && event->type == JDNS_EVENT_SHUTDOWN);
+    jdns_event_delete(event);
+    assert(!next_event(s));
+    jdns_rr_delete(rr);
+    jdns_session_delete(s);
+}
+
 static void malformed_multicast_and_shutdown(void)
 {
     FakeNetwork f = {0};
@@ -912,6 +937,7 @@ int main(void)
     full_cache_recovers_after_expiry();
     query_reuse_cancel_and_probe();
     malformed_multicast_and_shutdown();
+    shutdown_with_publication();
     temporary_output_backpressure();
     unique_update_ignores_old_goodbye();
     cancelling_non_head_publication_unlinks_all_queues();

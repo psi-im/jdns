@@ -1261,7 +1261,7 @@ int jdns_init_multicast(jdns_session_t *s, const jdns_datagram_callbacks_t *call
 
 void jdns_shutdown(jdns_session_t *s)
 {
-    if(s->shutdown == 0)
+    if(s && s->initialized && !s->shutdown)
     {
         s->shutdown = 1;
         cancel_all_tcp(s);
@@ -1393,7 +1393,7 @@ int jdns_query(jdns_session_t *s, const unsigned char *name, int rtype)
 {
     int id;
     jdns_string_t *qname;
-    if(!s || !s->initialized || !name)
+    if(!s || !s->initialized || s->shutdown || !name)
         return -1;
     qname = rtype >= 1 && rtype <= 65535 ? jdns_packet_query_name(name) : 0;
     if(!qname)
@@ -1483,14 +1483,14 @@ void jdns_cancel_query(jdns_session_t *s, int id)
 
 int jdns_publish(jdns_session_t *s, int mode, const jdns_rr_t *rr)
 {
-    if(!s || !s->initialized || s->mode != 1 || !rr)
+    if(!s || !s->initialized || s->shutdown || s->mode != 1 || !rr)
         return -1;
     return _multicast_publish(s, mode, rr);
 }
 
 void jdns_update_publish(jdns_session_t *s, int id, const jdns_rr_t *rr)
 {
-    if(s && s->initialized && s->mode == 1 && rr)
+    if(s && s->initialized && !s->shutdown && s->mode == 1 && rr)
         _multicast_update_publish(s, id, rr);
 }
 
@@ -1502,7 +1502,10 @@ void jdns_cancel_publish(jdns_session_t *s, int id)
 
     _remove_events(s, JDNS_EVENT_PUBLISH, id);
 
-    _multicast_cancel_publish(s, id);
+    // Shutdown owns all withdrawals and may already have sent the
+    // goodbyes. Cancellation can still suppress a pending application event.
+    if(!s->shutdown)
+        _multicast_cancel_publish(s, id);
 }
 
 int jdns_step(jdns_session_t *s)
