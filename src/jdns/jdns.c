@@ -2468,11 +2468,13 @@ int _unicast_do_reads(jdns_session_t *s, int64_t now)
             }
         }
 
-        if(q && !q->tcp_server && matches_unicast_reply(packet, q))
+        if(q && matches_unicast_reply(packet, q))
             ns = reply_source(s, q, addr, port);
         jdns_address_delete(addr);
 
-        if(!ns)
+        // Another contacted server may still produce a complete response
+        // during a stream retry. Never start a second stream for this query.
+        if(!ns || (q->tcp_server && (q->tcp_server == ns || packet->opts.tc)))
         {
             _debug_line(s, "ignoring unmatched DNS response");
             jdns_packet_delete(packet);
@@ -2715,6 +2717,10 @@ void _process_message(jdns_session_t *s, jdns_packet_t *packet, int64_t now, que
         return;
     }
 
+    // A validated UDP answer from another endpoint won the race. Revoke
+    // the pending stream even if the answer starts a new CNAME lookup.
+    if(q->tcp_server)
+        detach_tcp(s, q, 1);
     if(process_answer(s, r, q))
     {
         _remove_query_datagrams(s, q);

@@ -375,6 +375,46 @@ static void check_tcp_retry(int kind)
     jdns_session_delete(s);
 }
 
+static void check_udp_during_tcp(int failure)
+{
+    Network net = {0};
+    int id;
+    jdns_session_t *s;
+    net.tcp = 1;
+    s = start(&net, 0, &id);
+    net.now = 810;
+    jdns_step(s);
+    assert(net.sends == 2 && net.source == 0xc0000202);
+
+    // The first server's TC arrives after we have contacted the second.
+    net.source = 0xc0000201;
+    truncated(s, &net);
+    net.source = 0xc0000202;
+    truncated(s, &net);
+    assert(net.attempts == 1 && !net.cancelled);
+    if(failure) {
+        // An error at the second server cannot retire the first stream.
+        int full_length = net.length;
+        net.reply[3] = 0x82;
+        net.reply[7] = 0;
+        net.length = net.query_length;
+        deliver(s, &net, -1);
+        assert(!net.cancelled);
+        net.reply[3] = 0x80;
+        net.reply[7] = 1;
+        net.length = full_length;
+        assert(jdns_async_complete(s, net.last_id, net.reply, net.length));
+        expect_status(s, id, JDNS_STATUS_SUCCESS);
+    }
+    else {
+        deliver(s, &net, id);
+        assert(net.cancelled == 1);
+        assert(!jdns_async_complete(s, net.last_id, net.reply, net.length));
+    }
+    assert(!jdns_next_event(s));
+    jdns_session_delete(s);
+}
+
 static void check_tcp_retirement(int kind)
 {
     Network net = {0};
@@ -460,6 +500,8 @@ int main(void)
 {
     int kind;
     check_tcp_success();
+    check_udp_during_tcp(0);
+    check_udp_during_tcp(1);
     for(kind = 0; kind < 5; ++kind)
         check_tcp_retry(kind);
     for(kind = 0; kind < 5; ++kind)
