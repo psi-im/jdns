@@ -25,11 +25,18 @@ QByteArray frame(const QByteArray &query)
     return data;
 }
 
+// Pass the signal directly to connect. A constexpr member pointer can
+// refer to an import thunk on Windows that Qt's meta-object cannot match.
+template<typename Handler>
+void connectSocketError(QAbstractSocket *socket, QObject *context, Handler handler)
+{
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-constexpr auto socketErrorSignal = &QAbstractSocket::errorOccurred;
+    QObject::connect(socket, &QAbstractSocket::errorOccurred, context, handler);
 #else
-constexpr auto socketErrorSignal = static_cast<void (QAbstractSocket::*)(QAbstractSocket::SocketError)>(&QAbstractSocket::error);
+    QObject::connect(socket, static_cast<void (QAbstractSocket::*)(QAbstractSocket::SocketError)>(&QAbstractSocket::error),
+                     context, handler);
 #endif
+}
 
 #ifndef QT_NO_SSL
 class QtTlsDriver final : public QJDnsTlsDriver
@@ -45,7 +52,7 @@ public:
         socket.setReadBufferSize(QJDnsWire::MaxMessageSize + 2);
         connect(&socket, &QSslSocket::encrypted, this, &QJDnsTlsDriver::authenticated);
         connect(&socket, &QSslSocket::readyRead, this, [this]() { emit plaintext(socket.readAll()); });
-        connect(&socket, socketErrorSignal, this, [this]() { emit failed(socket.errorString()); });
+        connectSocketError(&socket, this, [this]() { emit failed(socket.errorString()); });
         connect(&socket, &QSslSocket::disconnected, this, [this]() {
             emit failed(QStringLiteral("DNS-over-TLS connection closed prematurely"));
         });
@@ -250,7 +257,7 @@ void QJDnsTcpStream::start(const QString &server, quint16 port, const QByteArray
     connect(socket, &QTcpSocket::readyRead, this, [this, responseLimit]() {
         receive(socket->readAll(), responseLimit);
     });
-    connect(socket, socketErrorSignal, this, [this]() {
+    connectSocketError(socket, this, [this]() {
         emit finished({}, QStringLiteral("DNS-over-TCP socket: %1").arg(socket->errorString()));
     });
     connect(socket, &QTcpSocket::disconnected, this, [this]() {
