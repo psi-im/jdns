@@ -721,8 +721,9 @@ int jdns_step_multicast(jdns_session_t *s)
 
     while(s->handle_writable)
     {
-        // mdnsd_out consumes work. Retain the exported packet if the
-        // transport declines it, including a one-shot unicast response.
+        int unicast = 0;
+        // Only multicast responses are consumed at packet construction.
+        // The daemon keeps direct replies and questions until acceptance.
         if(!s->mdns_pending)
         {
             jdns_address_t *addr;
@@ -732,7 +733,9 @@ int jdns_step_multicast(jdns_session_t *s)
             if(!jdns_packet_export(packet, JDNS_UDP_MUL_OUT_MAX))
             {
                 _debug_line(s, "outgoing packet export error, not sending");
-                if(!packet->opts.qr && packet->authorityRecords->count)
+                if(addr)
+                    mdnsd_unicast_done(s->mdns);
+                else if(!packet->opts.qr && packet->authorityRecords->count)
                     mdnsd_probe_result(s->mdns, packet, 0);
                 else if(!packet->opts.qr)
                     mdnsd_query_result(s->mdns, packet, 1); // skip unencodable packet
@@ -740,6 +743,7 @@ int jdns_step_multicast(jdns_session_t *s)
                 jdns_packet_delete(packet);
                 continue;
             }
+            unicast = addr != NULL;
             s->mdns_pending = packet;
             s->mdns_destination = addr ? addr : jdns_address_copy(s->maddr);
             s->mdns_port = addr ? port : s->port;
@@ -753,7 +757,9 @@ int jdns_step_multicast(jdns_session_t *s)
         {
             // Rebuild unsent questions and proposals on wakeup. Their
             // subscriptions, Known Answers and lifetimes may have changed.
-            if(!packet->opts.qr)
+            if(unicast)
+                clear_pending(s);
+            else if(!packet->opts.qr)
             {
                 if(!packet->authorityRecords->count)
                     mdnsd_query_result(s->mdns, packet, 0);
@@ -762,7 +768,9 @@ int jdns_step_multicast(jdns_session_t *s)
             s->handle_writable = 0;
             break;
         }
-        if(!packet->opts.qr && packet->authorityRecords->count)
+        if(unicast)
+            mdnsd_unicast_done(s->mdns);
+        else if(!packet->opts.qr && packet->authorityRecords->count)
             mdnsd_probe_result(s->mdns, packet, 1);
         else if(!packet->opts.qr)
             mdnsd_query_result(s->mdns, packet, 1);

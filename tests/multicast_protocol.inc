@@ -424,6 +424,45 @@ static void blocked_reply(int cancel)
     jdns_session_delete(s);
 }
 
+static void blocked_partial_reply(int legacy)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_rr_t *rr = new_ptr_record();
+    int before, offset, first = jdns_publish(s, JDNS_PUBLISH_SHARED, rr), second;
+    consume_event(s, JDNS_EVENT_PUBLISH, first, JDNS_STATUS_SUCCESS);
+    jdns_rr_set_PTR(rr, (const unsigned char *)"other._demo._tcp.local.");
+    second = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    consume_event(s, JDNS_EVENT_PUBLISH, second, JDNS_STATUS_SUCCESS);
+    jdns_rr_delete(rr);
+    pump(s, &f, 32);
+    before = f.sends;
+    f.source_port = legacy ? 53000 : 5353;
+    f.fail_writes = 1;
+    make_question(&f, JDNS_RTYPE_PTR, legacy ? 1 : 0x8001);
+    jdns_set_handle_readable(s, 7);
+    jdns_step(s);
+    jdns_step(s);
+    assert(!f.fail_writes && f.sends == before);
+    jdns_cancel_publish(s, first);
+    // The first accepted datagram must be the surviving direct reply.
+    f.block_write_at = before + 2;
+    jdns_set_handle_writable(s, 7);
+    jdns_step(s);
+    assert(f.sends == before + 1);
+    check_answer(&f, 0x7f000001, f.source_port, 1);
+    offset = legacy ? skip_wire_name(&f, 12) + 4 : 12;
+    offset = skip_wire_name(&f, offset) + 10;
+    assert(offset + 6 <= f.sent_length && !memcmp(f.sent + offset, "\005other", 6));
+    jdns_set_handle_writable(s, 7);
+    jdns_step(s);
+    assert(f.sends == before + 2);
+    check_answer(&f, 0xe00000fb, 5353, 1);
+    offset = skip_wire_name(&f, 12);
+    assert(!wire16(f.sent + offset + 6)); // withdrawn record's goodbye
+    jdns_session_delete(s);
+}
+
 static void queued_error_survives_probe(void)
 {
     FakeNetwork f = {0};
@@ -439,6 +478,8 @@ static void protocol_tests(void)
 {
     blocked_reply(0);
     blocked_reply(1);
+    blocked_partial_reply(0);
+    blocked_partial_reply(1);
     queued_error_survives_probe();
     question_routing();
     ipv6_routing();

@@ -82,6 +82,8 @@ struct mytimeval *mdnsd_sleep(mdnsd d, int writable);
 void mdnsd_probe_result(mdnsd d, const jdns_packet_t *m, int sent);
 // A blocked question is rebuilt using current cache contents on wakeup.
 void mdnsd_query_result(mdnsd d, const jdns_packet_t *m, int sent);
+// Retire the current direct response once the transport accepts it.
+void mdnsd_unicast_done(mdnsd d);
 //
 ////////////
 

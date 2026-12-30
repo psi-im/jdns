@@ -387,7 +387,7 @@ static void _r_send(mdnsd d, mdnsdr r, int delayed)
     _r_push(&d->a_pause,r);
 }
 
-static void _u_pop(mdnsd d)
+void mdnsd_unicast_done(mdnsd d)
 {
     struct unicast *u = d->uanswers;
     d->uanswers = u->next;
@@ -800,7 +800,7 @@ void mdnsd_free(mdnsd d)
     }
 
     while(d->uanswers)
-        _u_pop(d);
+        mdnsd_unicast_done(d);
 
     for(i = 0; i < SPRIME; ++i)
     {
@@ -1509,20 +1509,19 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
         }
         if(ret)
         {
+            // Keep the publication references queued until the write
+            // succeeds. A blocked response can lose a single member.
             *port = u->port;
-            *addr = u->to;
-            u->to = NULL;
+            *addr = jdns_address_copy(u->to);
             if(u->questions)
             {
                 m->id = u->id;
                 jdns_list_delete(m->questions);
-                m->questions = u->questions;
-                u->questions = NULL;
+                m->questions = jdns_list_copy(u->questions);
             }
-        }
-        _u_pop(d);
-        if(ret)
             goto end;
+        }
+        mdnsd_unicast_done(d);
     }
 
 //printf("OUT: probing %X now %X pause %X publish %X\n",d->probing,d->a_now,d->a_pause,d->a_publish);
