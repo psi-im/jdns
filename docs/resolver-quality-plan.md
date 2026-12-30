@@ -31,10 +31,48 @@ Use a private implementation for additional clock, cache and endpoint state.
    CI on pull requests and periodically. Exercise real Qt 5 and Qt 6 wrappers
    and cross-platform builds. Compare exported public symbols and installed
    headers with the baseline. Record any unavailable checks explicitly.
-6. **Distribution.** After review and explicit release approval, verify the
-   master revision and CI, prepare 3.1.5, check the release artifacts and
-   only then update the JDNS dependency in Iris. Keep the previous immutable
+6. **Distribution.** Defer version selection and publishing until a separate
+   release decision. Consider a minor version for the behavior changes.
+   With explicit approval, verify master and CI, check the release artifacts
+   and only then update the JDNS dependency in Iris. Keep the previous immutable
    release available for rollback.
+
+## Implementation and validation record
+
+The changes are split for review. Apply #45 before #48, then #49.
+The address parser in #47 and the CI change in #46 are independent.
+
+| Work | Implementation | Regression checks |
+| --- | --- | --- |
+| 1 | #45, #47, #48 | Wire labels, declared sections, IPv4/IPv6, canonical names, wrong questions, unsent and removed endpoints, legacy mDNS |
+| 2 | #48 | Whole RRsets, remaining TTL, alias chains, SOA scope, negative expiry, supplementary data isolation and TC retry |
+| 3 | #48, #49 | Both 32-bit tick crossings, long idle, long TTL, bounded cache, refresh, rescue and expiry |
+| 4 | #48, #49 | Exact and ANY subscriptions, re-probe, cancellations, blocked writes, QU/QM, legacy SRV, IPv4/IPv6 and known answers |
+| 5 | #46 and per-PR CI | Static/shared CTest, Qt transport tests, sanitizers and installed C API comparison |
+| 6 | Deferred | Version, release and Iris update require separate approval |
+
+On Linux, the combined sources were tested in Debug and Release with static
+and shared libraries. Against baseline 58a1c6a, the installed C headers
+match after ignoring comments and whitespace. All 92 declared public C
+functions remain exported with SONAME `libjdns.so.3`. Some internal symbols
+visible in ELF changed. Only declarations in installed headers are public.
+The local sandbox restricts loopback sockets and LeakSanitizer. Use the
+GitHub Actions Qt 5/6 and Clang sanitizer jobs for those checks.
+
+### Observable changes and scope
+
+- An mDNS goodbye schedules removal one second later. A matching positive
+  announcement during that interval rescues the record. Consumers that
+  assumed immediate removal should allow for this delay.
+- A 60-second unicast record read after 30 seconds reports 30 seconds.
+  NXDOMAIN without a usable SOA does not seed the cache.
+- A native transport must finish any stream retry before returning a
+  complete packet. A datagram session can try another configured server
+  on TC. It has no stream callback.
+- The public clock still returns an int. Active timers require a sample
+  at least once per full 32-bit millisecond period.
+- Full simultaneous-probe tie-breaking and reassembly of incoming
+  multi-packet Known-Answer lists remain separate protocol work.
 
 ## Local verification
 
