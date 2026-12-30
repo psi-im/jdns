@@ -765,6 +765,125 @@ error:
     return 0;
 }
 
+static int write_rdata(const jdns_packet_resource_t *r, unsigned char *start,
+                       unsigned char *last, unsigned char **bufp, jdns_list_t *lookup)
+{
+    unsigned char *buf = *bufp;
+    int i;
+    for(i = 0; i < r->writelog->count; ++i)
+    {
+        const jdns_packet_write_t *write = (const jdns_packet_write_t *)r->writelog->item[i];
+        if(write->type == JDNS_PACKET_WRITE_RAW)
+        {
+            if(write->value->size > last - buf)
+                return 0;
+            memcpy(buf, write->value->data, write->value->size);
+            buf += write->value->size;
+        }
+        else if(!writelabel(write->value, (int)(buf - start), (int)(last - buf), &buf, lookup))
+            return 0;
+    }
+    *bufp = buf;
+    return 1;
+}
+
+/* RFC 6762 sections 8.2 and 18.14. Expand only the name fields for which
+ * compression is allowed. Copy all other bytes verbatim, including case. */
+jdns_string_t *jdns_packet_resource_data(const jdns_packet_resource_t *r, const jdns_packet_t *packet)
+{
+    int at = 0, names = 0, tail = 0;
+    jdns_string_t *result = jdns_string_new();
+    unsigned char *buf;
+    if(!packet)
+    {
+        int i, size = 0;
+        for(i = 0; i < r->writelog->count; ++i)
+        {
+            const jdns_packet_write_t *w = (const jdns_packet_write_t *)r->writelog->item[i];
+            int len = w->type == JDNS_PACKET_WRITE_RAW ? w->value->size : MAX_LABEL_LENGTH;
+            if(len > 65535 - size)
+                goto error;
+            size += len;
+        }
+        buf = result->data = (unsigned char *)jdns_alloc(size + 1);
+        if(!write_rdata(r, buf, buf + size, &buf, NULL))
+            goto error;
+    }
+    else
+    {
+        switch(r->qtype)
+        {
+            case JDNS_RTYPE_NS:
+            case JDNS_RTYPE_CNAME:
+            case JDNS_RTYPE_PTR:
+            case 39: // DNAME
+                names = 1;
+                break;
+            case JDNS_RTYPE_MX:
+            case 18: // AFSDB
+            case 21: // RT
+            case 36: // KX
+                at = 2;
+                names = 1;
+                break;
+            case JDNS_RTYPE_SRV:
+                at = 6;
+                names = 1;
+                break;
+            case 6: // SOA
+                names = 2;
+                tail = 20;
+                break;
+            case 17: // RP
+            case 26: // PX
+                at = r->qtype == 26 ? 2 : 0;
+                names = 2;
+                break;
+            case 47: // NSEC
+                names = 1;
+                tail = -1;
+                break;
+            default:
+                tail = r->rdlength;
+                break;
+        }
+        if(at > r->rdlength)
+            goto error;
+        buf = result->data = (unsigned char *)jdns_alloc(r->rdlength + names * MAX_LABEL_LENGTH + 1);
+        if(at)
+        {
+            memcpy(buf, r->rdata, at);
+            buf += at;
+        }
+        while(names--)
+        {
+            jdns_string_t *name;
+            int length;
+            if(!jdns_packet_resource_read_name(r, packet, &at, &name))
+                goto error;
+            length = name_to_label(name, buf);
+            jdns_string_delete(name);
+            if(length < 0)
+                goto error;
+            buf += length;
+        }
+        if(tail >= 0 && tail != r->rdlength - at)
+            goto error;
+        if(at < r->rdlength)
+        {
+            memcpy(buf, r->rdata + at, r->rdlength - at);
+            buf += r->rdlength - at;
+        }
+    }
+    *buf = 0;
+    result->size = (int)(buf - result->data);
+    return result;
+
+error:
+    jdns_string_delete(result);
+    return NULL;
+}
+
 static int append_rrsection(const jdns_list_t *src, int at, int left, unsigned char **bufp,
                             jdns_list_t *lookup, int legacy)
 {
@@ -792,27 +911,9 @@ static int append_rrsection(const jdns_list_t *src, int at, int left, unsigned c
         rdlengthp = buf;
         buf += 2;
 
-        // play write log
-        for(i = 0; i < r->writelog->count; ++i)
-        {
-            jdns_packet_write_t *write = (jdns_packet_write_t *)r->writelog->item[i];
-            if(write->type == JDNS_PACKET_WRITE_RAW)
-            {
-                if(buf + write->value->size > last)
-                    goto error;
-
-                memcpy(buf, write->value->data, write->value->size);
-                buf += write->value->size;
-            }
-            else // JDNS_PACKET_WRITE_NAME
-            {
-                // RFC 6762 section 18.14 forbids compressing the SRV target in
-                // a legacy reply. Its owner may still use compression.
-                jdns_list_t *names = legacy && r->qtype == JDNS_RTYPE_SRV ? NULL : lookup;
-                if(!writelabel(write->value, (int)(buf - start), (int)(last - buf), &buf, names))
-                    goto error;
-            }
-        }
+        // Legacy SRV targets must be written without compression (RFC 6762 section 18.14).
+        if(!write_rdata(r, start, last, &buf, legacy && r->qtype == JDNS_RTYPE_SRV ? NULL : lookup))
+            goto error;
 
         i = (int)(buf - rdlengthp); // should be rdata size + 2
         if(i - 2 > 0xffff)

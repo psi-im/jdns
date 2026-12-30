@@ -1,0 +1,244 @@
+/* RFC 6762 sections 8.1 and 8.2, using multicast.c's virtual clock.
+ * SPDX-License-Identifier: MIT
+ */
+static const unsigned char probe_owner[] = "_demo._tcp.local.";
+static const unsigned char probe_low[] = {169, 254, 99, 200};
+static const unsigned char probe_high[] = {169, 254, 200, 50};
+
+static int propose(jdns_session_t *s, const unsigned char *owner, int type,
+                   const unsigned char *data, int length)
+{
+    jdns_rr_t *rr = jdns_rr_new();
+    int id;
+    jdns_rr_set_owner(rr, owner);
+    jdns_rr_set_record(rr, type, data, length);
+    rr->ttl = 120;
+    id = jdns_publish(s, JDNS_PUBLISH_UNIQUE, rr);
+    assert(id > 0);
+    jdns_rr_delete(rr);
+    return id;
+}
+
+static void proposal_rr(FakeNetwork *f, int type, const unsigned char *data, int length)
+{
+    unsigned char *rr = f->received + f->received_length;
+    assert(f->received_length + 12 + length <= (int)sizeof(f->received));
+    put16(rr, 0xc00c); // owner in the question
+    put16(rr + 2, (unsigned)type);
+    put16(rr + 4, 0x8001); // the cache-flush bit is ignored
+    put16(rr + 8, 90); // TTL is irrelevant
+    put16(rr + 10, (unsigned)length);
+    memcpy(rr + 12, data, (size_t)length);
+    f->received_length += 12 + length;
+    ++f->received[9];
+}
+
+static void inject_probe(jdns_session_t *s, FakeNetwork *f)
+{
+    jdns_set_handle_readable(s, 7);
+    jdns_step(s);
+    assert(!f->received_length);
+}
+
+static void expect_probe(const FakeNetwork *f, int records)
+{
+    int pos = skip_wire_name(f, 12);
+    assert(!wire16(f->sent + 2) && wire16(f->sent + 4) == 1);
+    assert(wire16(f->sent + 8) == (unsigned)records);
+    assert(wire16(f->sent + pos) == JDNS_RTYPE_ANY);
+    assert(wire16(f->sent + pos + 2) == 0x8001);
+}
+
+static void single_proposal(int lose)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int id = propose(s, probe_owner, JDNS_RTYPE_A, lose ? probe_low : probe_high, 4);
+    int i;
+    f.now = 250;
+    jdns_step(s);
+    assert(f.sends == 1);
+    expect_probe(&f, 1);
+    make_question(&f, JDNS_RTYPE_ANY, 0x8001);
+    proposal_rr(&f, JDNS_RTYPE_A, lose ? probe_high : probe_low, 4);
+    inject_probe(s, &f);
+    assert(!next_event(s));
+    if(lose) {
+        // A replay of the winning probe cannot restart the one-second wait.
+        f.now += 500;
+        make_question(&f, JDNS_RTYPE_ANY, 0x8001);
+        proposal_rr(&f, JDNS_RTYPE_A, probe_high, 4);
+        inject_probe(s, &f);
+        f.now += 499;
+        jdns_step(s);
+        assert(f.sends == 1 && !next_event(s));
+        ++f.now;
+        jdns_step(s);
+        assert(f.sends == 2);
+        expect_probe(&f, 1);
+    }
+    for(i = 0; i < 2; ++i) {
+        f.now += 250;
+        jdns_step(s);
+        assert(f.sends == 2 + lose + i && !next_event(s));
+        expect_probe(&f, 1);
+    }
+    f.now += 249;
+    jdns_step(s);
+    assert(!next_event(s));
+    ++f.now;
+    jdns_step(s);
+    consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_SUCCESS);
+    assert(!next_event(s));
+    jdns_session_delete(s);
+}
+
+static void multiple_proposals(int lose)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    // The peer sends the SRV before the TXT and uses a compressed SRV
+    // target. The local target is stored as a presentation name.
+    unsigned char srv[] = {0,0, 0,0, 0,42, 0xc0,12};
+    unsigned char txt[] = {1,'a'};
+    jdns_rr_t *rr = new_ptr_record();
+    int a, b;
+    jdns_rr_set_SRV(rr, probe_owner, 42, 0, 0);
+    a = jdns_publish(s, JDNS_PUBLISH_UNIQUE, rr);
+    jdns_rr_delete(rr);
+    b = propose(s, probe_owner, JDNS_RTYPE_TXT, txt, sizeof(txt));
+    assert(a != b);
+    f.now = 250;
+    jdns_step(s);
+    assert(f.sends == 1);
+    expect_probe(&f, 2);
+    make_question(&f, JDNS_RTYPE_ANY, 0x8001);
+    if(lose)
+        srv[5] = 43;
+    proposal_rr(&f, JDNS_RTYPE_SRV, srv, sizeof(srv));
+    proposal_rr(&f, JDNS_RTYPE_TXT, txt, sizeof(txt));
+    proposal_rr(&f, JDNS_RTYPE_TXT, txt, sizeof(txt));
+    inject_probe(s, &f);
+    f.now += 250;
+    jdns_step(s);
+    assert(f.sends == (lose ? 1 : 2) && !next_event(s));
+    if(lose) {
+        f.now += 750;
+        jdns_step(s);
+        assert(f.sends == 2);
+    }
+    expect_probe(&f, 2);
+    jdns_cancel_publish(s, a);
+    jdns_cancel_publish(s, b);
+    jdns_session_delete(s);
+}
+
+static void later_record_wins(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int id = propose(s, probe_owner, JDNS_RTYPE_A, probe_low, 4);
+    int independent = propose(s, (const unsigned char *)"another.local.", JDNS_RTYPE_A, probe_high, 4);
+    f.now = 250;
+    jdns_step(s);
+    assert(f.sends == 2);
+    make_question(&f, JDNS_RTYPE_ANY, 0x8001);
+    proposal_rr(&f, JDNS_RTYPE_A, probe_low, 4);
+    proposal_rr(&f, JDNS_RTYPE_A, probe_high, 4);
+    inject_probe(s, &f);
+    f.now += 250;
+    jdns_step(s);
+    assert(f.sends == 3);
+    f.now += 250;
+    jdns_step(s);
+    assert(f.sends == 4);
+    f.now += 250;
+    jdns_step(s);
+    consume_event(s, JDNS_EVENT_PUBLISH, independent, JDNS_STATUS_SUCCESS);
+    assert(!next_event(s));
+    jdns_step(s); // announcement
+    f.now += 250;
+    jdns_step(s);
+    expect_probe(&f, 1);
+    // An established owner's response to our new ANY probe takes priority.
+    f.received_length = make_ptr_response(f.received, 120);
+    inject_probe(s, &f);
+    consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_CONFLICT);
+    assert(!next_event(s));
+    jdns_session_delete(s);
+}
+
+static void blocked_first_probe(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int id = propose(s, probe_owner, JDNS_RTYPE_A, probe_low, 4);
+    f.fail_writes = 1;
+    f.now = 250;
+    jdns_step(s);
+    assert(!f.sends && !f.fail_writes);
+    f.now += 5000;
+    f.received_length = make_ptr_response(f.received, 120);
+    inject_probe(s, &f);
+    assert(!next_event(s)); // no conflict before an actual send
+    jdns_set_handle_writable(s, 7);
+    jdns_step(s);
+    assert(f.sends == 1);
+    expect_probe(&f, 1);
+    f.now += 249;
+    jdns_step(s);
+    assert(f.sends == 1);
+    ++f.now;
+    jdns_step(s);
+    assert(f.sends == 2);
+    jdns_cancel_publish(s, id);
+    jdns_session_delete(s);
+}
+
+static void excessive_conflicts(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int i;
+    for(i = 1; i <= 15; ++i) {
+        int id = propose(s, probe_owner, JDNS_RTYPE_A, probe_low, 4);
+        f.now += 250;
+        jdns_step(s);
+        assert(f.sends == i);
+        f.received_length = make_ptr_response(f.received, 120);
+        inject_probe(s, &f);
+        consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_CONFLICT);
+    }
+    propose(s, probe_owner, JDNS_RTYPE_A, probe_low, 4);
+    f.now += 4999;
+    jdns_step(s);
+    assert(f.sends == 15 && !next_event(s));
+    ++f.now;
+    jdns_step(s);
+    assert(f.sends == 16);
+    jdns_session_delete(s);
+}
+
+static void oversized_proposal(void)
+{
+    static const unsigned char data[9000] = {0};
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int id = propose(s, probe_owner, 65000, data, sizeof(data));
+    pump(s, &f, 5);
+    consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_ERROR);
+    assert(!f.sends && !next_event(s));
+    jdns_session_delete(s);
+}
+
+static void tiebreak_tests(void)
+{
+    oversized_proposal();
+    single_proposal(0);
+    single_proposal(1);
+    multiple_proposals(0);
+    multiple_proposals(1);
+    later_record_wins();
+    blocked_first_probe();
+    excessive_conflicts();
+}

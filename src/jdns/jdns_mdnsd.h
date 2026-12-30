@@ -78,6 +78,8 @@ int mdnsd_out(mdnsd d, jdns_packet_t **m, jdns_address_t **addr, unsigned short 
 //
 // returns the max wait-time until mdnsd_out() needs to be called again
 struct mytimeval *mdnsd_sleep(mdnsd d, int writable);
+// Count probes only once a transport has accepted them.
+void mdnsd_probe_result(mdnsd d, const jdns_packet_t *m, int sent);
 //
 ////////////
 

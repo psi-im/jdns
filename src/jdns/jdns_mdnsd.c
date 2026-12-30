@@ -82,6 +82,27 @@ struct unicast
     struct unicast *next;
 };
 
+// RFC 6762 section 7.2. Keep only the matching local publications and
+// their reply modes. No packet data or peer-supplied record list survives.
+#define MAX_DEFERRED 64
+#define MAX_DEFERRED_PER_SOURCE 4
+
+struct deferred_record
+{
+    mdnsdr record; // borrowed until the publication changes or is withdrawn
+    int reply;
+};
+
+struct deferred
+{
+    jdns_address_t *source;
+    uint64_t due;
+    int accepting;
+    size_t count;
+    struct deferred_record *records;
+    struct deferred *next;
+};
+
 struct cached
 {
     struct mdnsda_struct rr;
@@ -94,11 +115,11 @@ struct cached
 struct mdnsdr_struct
 {
     struct mdnsda_struct rr;
-    uint64_t multicast_ms;
+    uint64_t multicast_ms, probe_due;
     // Per-datagram scratch space, separate from the publication queues.
     struct mdnsdr_struct *matched;
     int reply;
-    char unique; // # of checks performed to ensure
+    char unique; // 0 shared, 1 pending, 2..4 probing, 5 established
     int tries;
     void (*pubresult)(int, char *, int, void *);
     void *arg;
@@ -110,13 +131,16 @@ struct mdnsd_struct
     char shutdown;
     uint64_t next_expiry;
     struct cached *known; // pending Known-Answer list, borrowed from cache
-    struct mytimeval now, sleep, pause, probe, publish;
+    struct mytimeval now, sleep, pause, publish;
+    uint64_t conflicts[15], probe_not_before;
+    unsigned int next_conflict;
     int class, frame;
     struct cached *cache[LPRIME];
     int cache_count;
     struct mdnsdr_struct *published[SPRIME], *probing, *a_now, *a_pause, *a_publish;
     struct unicast *uanswers;
     int unicast_count;
+    struct deferred *deferred;
     struct query *queries[SPRIME], *qlist;
     uint64_t (*cb_time_now)(struct mdnsd_struct *dp, void *arg);
     int (*cb_rand_int)(struct mdnsd_struct *dp, void *arg);
@@ -237,14 +261,35 @@ void _r_push(mdnsdr *list, mdnsdr r)
     *list = r;
 }
 
-// set this r to probing, set next probe time
-void _r_probe(mdnsd d, mdnsdr r)
+/* Keep one retry budget per link. A burst of 15 conflicts within ten
+ * seconds triggers the additional five-second delay in RFC 6762 §8.1. */
+static void note_conflict(mdnsd d)
 {
-    (void)d;
-    (void)r;
+    uint64_t now = _tv_ms(d->now);
+    d->conflicts[d->next_conflict] = now + 10000;
+    d->next_conflict = (d->next_conflict + 1) % 15;
+    if(d->conflicts[d->next_conflict] > now)
+        d->probe_not_before = now + 5000;
 }
 
-// force any r out right away, if valid
+static void restart_probes(mdnsd d, unsigned char *name, uint64_t due)
+{
+    mdnsdr r;
+    if(due < d->probe_not_before)
+        due = d->probe_not_before;
+    for(r = _r_next(d, NULL, (char *)name, QTYPE_ANY); r; r = _r_next(d, r, (char *)name, QTYPE_ANY))
+        if(r->unique && r->unique < 5 && r->probe_due > due)
+            due = r->probe_due;
+    for(r = _r_next(d, NULL, (char *)name, QTYPE_ANY); r; r = _r_next(d, r, (char *)name, QTYPE_ANY))
+    {
+        if(r->unique && r->unique < 5)
+        {
+            r->unique = 1;
+            r->probe_due = due;
+        }
+    }
+}
+
 static void _r_unlink(mdnsdr *list, mdnsdr r)
 {
     while(*list && *list != r)
@@ -264,9 +309,45 @@ static void _r_unschedule(mdnsd d, mdnsdr r)
     r->list = 0;
 }
 
+static void _deferred_remove(struct deferred **link)
+{
+    struct deferred *pending = *link;
+    *link = pending->next;
+    jdns_address_delete(pending->source);
+    jdns_free(pending->records);
+    jdns_free(pending);
+}
+
+static void _deferred_forget(mdnsd d, mdnsdr r)
+{
+    struct deferred **link = &d->deferred;
+    while(*link)
+    {
+        struct deferred *pending = *link;
+        size_t i;
+        for(i = 0; i < pending->count; ++i)
+            if(pending->records[i].record == r)
+            {
+                pending->records[i] = pending->records[--pending->count];
+                break;
+            }
+        if(!pending->count)
+            _deferred_remove(link);
+        else
+            link = &pending->next;
+    }
+}
+
 void _r_publish(mdnsd d, mdnsdr r)
 {
-    if(r->unique && r->unique < 5) return; // probing already
+    _deferred_forget(d, r);
+    if(r->unique && r->unique < 5)
+    {
+        // A changed proposal restarts the entire tentative owner group.
+        mygettimeofday(d, &d->now);
+        restart_probes(d, r->rr.name, _tv_ms(d->now) + (unsigned)d->cb_rand_int(d, d->cb_arg) % 251);
+        return;
+    }
     _r_unschedule(d, r);
     r->tries = 0;
     d->publish.tv_sec = d->now.tv_sec; d->publish.tv_usec = d->now.tv_usec;
@@ -274,7 +355,7 @@ void _r_publish(mdnsd d, mdnsdr r)
 }
 
 // send r out asap
-void _r_send(mdnsd d, mdnsdr r)
+static void _r_send(mdnsd d, mdnsdr r, int delayed)
 {
     // removing record
     if(r->rr.ttl == 0)
@@ -289,8 +370,8 @@ void _r_send(mdnsd d, mdnsdr r)
         d->publish.tv_sec = d->now.tv_sec; d->publish.tv_usec = d->now.tv_usec;
         return;
     }
-    if(r->unique)
-    { // known unique ones can be sent asap
+    if(r->unique || delayed)
+    { // A multipacket query has already waited its full 400-500 ms.
         _r_unschedule(d, r);
         _r_push(&d->a_now,r);
         return;
@@ -339,6 +420,7 @@ void _r_done(mdnsd d, mdnsdr r)
     mdnsdr cur = 0;
     struct unicast *u;
     int i = _namehash_nocase((char *)r->rr.name) % SPRIME;
+    _deferred_forget(d, r);
     _r_unschedule(d, r);
     for(u = d->uanswers; u; u = u->next)
     {
@@ -542,7 +624,8 @@ void _a_copyq(jdns_list_t *dest, unsigned char *name, unsigned short type, unsig
     jdns_packet_question_delete(q);
 }
 
-void _a_copy(jdns_list_t *dest, unsigned char *name, unsigned short type, unsigned short class, unsigned long int ttl, mdnsda a)
+static jdns_packet_resource_t *publication_resource(unsigned char *name, unsigned short type,
+    unsigned short class, unsigned long ttl, mdnsda a)
 {
     jdns_packet_resource_t *r = jdns_packet_resource_new();
     r->qname = jdns_string_new();
@@ -584,6 +667,12 @@ void _a_copy(jdns_list_t *dest, unsigned char *name, unsigned short type, unsign
         jdns_packet_resource_add_name(r, name);
         jdns_string_delete(name);
     }
+    return r;
+}
+
+void _a_copy(jdns_list_t *dest, unsigned char *name, unsigned short type, unsigned short class, unsigned long int ttl, mdnsda a)
+{
+    jdns_packet_resource_t *r = publication_resource(name, type, class, ttl, a);
     jdns_list_insert(dest, r, -1);
     jdns_packet_resource_delete(r);
 }
@@ -652,6 +741,8 @@ void mdnsd_shutdown(mdnsd d)
 { // shutting down, zero out ttl and push out all records
     int i;
     mdnsdr cur,next;
+    while(d->deferred)
+        _deferred_remove(&d->deferred);
     d->a_now = d->a_pause = d->a_publish = d->probing = 0;
     for(i=0;i<SPRIME;i++)
         for(cur = d->published[i]; cur != 0;)
@@ -678,6 +769,9 @@ void mdnsd_flush(mdnsd d)
 void mdnsd_free(mdnsd d)
 {
     int i;
+
+    while(d->deferred)
+        _deferred_remove(&d->deferred);
 
     // loop through all hashes, free everything
     // free answers if any
@@ -720,6 +814,156 @@ void mdnsd_free(mdnsd d)
     jdns_free(d);
 }
 
+/* RFC 6762 section 8.2.1 compares sorted sets. TTL and cache-flush are
+ * irrelevant. The expanded RDATA is compared as unsigned octets, including
+ * the original spelling of any names inside it. */
+struct proposal
+{
+    unsigned short rrclass, type;
+    jdns_string_t *data;
+};
+
+static int compare_proposal(const void *left, const void *right)
+{
+    const struct proposal *a = (const struct proposal *)left;
+    const struct proposal *b = (const struct proposal *)right;
+    int cmp, length;
+    if(a->rrclass != b->rrclass)
+        return (int)a->rrclass - b->rrclass;
+    if(a->type != b->type)
+        return (int)a->type - b->type;
+    length = a->data->size < b->data->size ? a->data->size : b->data->size;
+    cmp = memcmp(a->data->data, b->data->data, (size_t)length);
+    return cmp ? cmp : a->data->size - b->data->size;
+}
+
+static int next_proposal(const struct proposal *list, int count, int index)
+{
+    int next = index + 1;
+    while(next < count && !compare_proposal(list + index, list + next))
+        ++next;
+    return next;
+}
+
+static int loses_tiebreak(mdnsd d, const jdns_packet_t *m, const jdns_packet_question_t *q)
+{
+    char *name = (char *)q->qname->data;
+    int local_count = 0, remote_count = 0, i, j, lost = 0;
+    struct proposal *local, *remote;
+    mdnsdr r;
+
+    for(r = _r_next(d, NULL, name, q->qtype); r; r = _r_next(d, r, name, q->qtype))
+        if(r->unique > 1 && r->unique < 5)
+            ++local_count;
+    if(!local_count)
+        return 0;
+
+    local = (struct proposal *)jdns_alloc(sizeof(*local) * local_count);
+    remote = (struct proposal *)jdns_alloc(sizeof(*remote) * m->authorityRecords->count);
+    local_count = 0;
+    for(i = 0; i < m->authorityRecords->count; ++i)
+    {
+        const jdns_packet_resource_t *rr = m->authorityRecords->item[i];
+        struct proposal *item;
+        if((q->qtype != QTYPE_ANY && q->qtype != rr->qtype) ||
+           ((q->qclass & 0x7fff) != 255 && (rr->qclass & 0x7fff) != d->class) ||
+           !jdns_domain_cmp(q->qname->data, rr->qname->data))
+            continue;
+        item = &remote[remote_count++];
+        item->rrclass = rr->qclass & 0x7fff;
+        item->type = rr->qtype;
+        item->data = jdns_packet_resource_data(rr, m);
+        if(!item->data)
+            goto done;
+    }
+    if(!remote_count)
+        goto done;
+    for(r = _r_next(d, NULL, name, q->qtype); r; r = _r_next(d, r, name, q->qtype))
+    {
+        struct proposal *item;
+        jdns_packet_resource_t *rr;
+        if(r->unique <= 1 || r->unique >= 5)
+            continue;
+        item = &local[local_count++];
+        rr = publication_resource(r->rr.name, r->rr.type, d->class, r->rr.ttl, &r->rr);
+        item->rrclass = rr->qclass;
+        item->type = rr->qtype;
+        item->data = jdns_packet_resource_data(rr, NULL);
+        jdns_packet_resource_delete(rr);
+        if(!item->data)
+            goto done;
+    }
+
+    qsort(local, local_count, sizeof(*local), compare_proposal);
+    qsort(remote, remote_count, sizeof(*remote), compare_proposal);
+    for(i = j = 0; i < local_count && j < remote_count;
+        i = next_proposal(local, local_count, i), j = next_proposal(remote, remote_count, j))
+    {
+        int cmp = compare_proposal(local + i, remote + j);
+        if(cmp)
+        {
+            lost = cmp < 0;
+            goto done;
+        }
+    }
+    lost = j < remote_count;
+done:
+    for(i = 0; i < local_count; ++i)
+        jdns_string_delete(local[i].data);
+    for(i = 0; i < remote_count; ++i)
+        jdns_string_delete(remote[i].data);
+    jdns_free(local);
+    jdns_free(remote);
+    return lost;
+}
+
+static void simultaneous_probes(mdnsd d, const jdns_packet_t *m)
+{
+    int i;
+    for(i = 0; i < m->questions->count; ++i)
+    {
+        const jdns_packet_question_t *q = m->questions->item[i];
+        int rrclass = q->qclass & 0x7fff;
+        if((rrclass == d->class || rrclass == 255) && loses_tiebreak(d, m, q))
+        {
+            // A stale probe can appear to win. Wait one second and try
+            // again. Only a conflicting response ends the publication.
+            note_conflict(d);
+            restart_probes(d, q->qname->data, _tv_ms(d->now) + 1000);
+        }
+    }
+}
+
+static void check_response_conflict(mdnsd d, const jdns_rr_t *an)
+{
+    mdnsdr r, next;
+    int probing = 0;
+    if(!an->ttl)
+        return;
+    for(r = _r_next(d, NULL, (char *)an->owner, QTYPE_ANY); r;
+        r = _r_next(d, r, (char *)an->owner, QTYPE_ANY))
+    {
+        if(!r->rr.ttl)
+            continue;
+        if(_a_match(an, &r->rr))
+            return;
+        if(r->unique > 1 && r->unique < 5)
+            probing = 1;
+    }
+
+    // A proposal for ANY claims the name across all types. Ignore answers
+    // before our first probe, including while waiting after a lost tie.
+    if(probing)
+        note_conflict(d);
+    for(r = _r_next(d, NULL, (char *)an->owner, QTYPE_ANY); r; r = next)
+    {
+        next = _r_next(d, r, (char *)an->owner, QTYPE_ANY);
+        if((r->unique > 1 && r->unique < 5) ||
+           (r->unique == 5 && r->rr.ttl && r->rr.type == an->type))
+            _conflict(d, r);
+    }
+}
+
 enum { REPLY_QM = 1, REPLY_QU = 2, REPLY_PROBE = 4 };
 
 static int _known_answer(const jdns_response_t *resp, mdnsdr r)
@@ -736,63 +980,13 @@ static int _known_answer(const jdns_response_t *resp, mdnsdr r)
     return 0;
 }
 
-static void _answer_questions(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp,
-                              const jdns_address_t *addr, unsigned short port)
+// A null request denotes an mDNS reply whose suppression window is over.
+// Legacy requests retain their original question section and transaction ID.
+static void _send_answers(mdnsd d, const jdns_packet_t *m, const jdns_address_t *addr,
+                          unsigned short port, mdnsdr matched, size_t count)
 {
-    mdnsdr matched = NULL;
-    size_t count = 0;
     struct unicast *u = NULL;
-    int i, legacy = port != d->port;
-
-    // A name can occur more than once (including overlapping ANY and typed
-    // questions). Decide once per record, after considering the whole packet.
-    for(i = 0; i < m->questions->count; ++i)
-    {
-        const jdns_packet_question_t *q = (jdns_packet_question_t *)m->questions->item[i];
-        int class = q->qclass & 0x7fff;
-        char *name = (char *)q->qname->data;
-        mdnsdr r, next;
-        if(class != d->class && class != 255)
-            continue;
-
-        for(r = _r_next(d, NULL, name, q->qtype); r; r = next)
-        {
-            int j, probe = 0, conflict = 0;
-            next = _r_next(d, r, name, q->qtype);
-            if(!r->rr.ttl)
-                continue;
-            if(!legacy)
-            {
-                for(j = 0; j < resp->authorityCount; ++j)
-                {
-                    const jdns_rr_t *ns = resp->authorityRecords[j];
-                    if(ns->type != r->rr.type || !jdns_domain_cmp(ns->owner, r->rr.name))
-                        continue;
-                    probe = 1;
-                    if(!_a_match(ns, &r->rr))
-                        conflict = 1;
-                }
-            }
-            if(r->unique && r->unique < 5)
-            {
-                if(conflict)
-                    _conflict(d, r);
-                continue; // tentative data must never be returned, even to legacy clients
-            }
-            if(!r->reply)
-            {
-                if(!legacy && _known_answer(resp, r))
-                    continue;
-                r->matched = matched;
-                matched = r;
-                ++count;
-            }
-            r->reply |= (legacy || (q->qclass & 0x8000)) ? REPLY_QU : REPLY_QM;
-            if(probe)
-                r->reply |= REPLY_PROBE;
-        }
-    }
-
+    int legacy = m && port != d->port;
     while(matched)
     {
         mdnsdr r = matched;
@@ -811,7 +1005,7 @@ static void _answer_questions(mdnsd d, const jdns_packet_t *m, const jdns_respon
             multicast = 1;
         if(multicast && (!r->tries || elapsed >= ((reply & REPLY_PROBE) ? 250u : 1000u)))
         {
-            _r_send(d, r);
+            _r_send(d, r, !m);
             if(!(reply & REPLY_PROBE))
                 unicast = 0;
         }
@@ -820,7 +1014,7 @@ static void _answer_questions(mdnsd d, const jdns_packet_t *m, const jdns_respon
         if(!u)
         {
             u = alloc_type(struct unicast);
-            u->id = m->id;
+            u->id = legacy ? m->id : 0;
             u->to = jdns_address_copy(addr);
             u->port = port;
             u->questions = legacy ? jdns_list_copy(m->questions) : NULL;
@@ -834,17 +1028,185 @@ static void _answer_questions(mdnsd d, const jdns_packet_t *m, const jdns_respon
     }
 }
 
+static uint64_t _deferred_deadline(mdnsd d)
+{
+    return _tv_ms(d->now) + 400 + (unsigned int)d->cb_rand_int(d, d->cb_arg) % 101;
+}
+
+static void _defer_answers(mdnsd d, const jdns_address_t *addr, mdnsdr matched, size_t count)
+{
+    int total = 0, from_source = 0;
+    struct deferred *item, *pending = NULL;
+
+    // The source address is the only correlation key (RFC 6762 section
+    // 15.2). A new question starts a separate list, even at the same IP.
+    for(item = d->deferred; item; item = item->next)
+    {
+        ++total;
+        if(jdns_address_cmp(item->source, addr))
+        {
+            ++from_source;
+            item->accepting = 0;
+        }
+    }
+    if(!count)
+        return;
+    // If the bounded queue is full, leave this query for its normal retry.
+    if(total < MAX_DEFERRED && from_source < MAX_DEFERRED_PER_SOURCE)
+    {
+        pending = alloc_type(struct deferred);
+        pending->source = jdns_address_copy(addr);
+        pending->due = _deferred_deadline(d);
+        pending->accepting = 1;
+        pending->records = jdns_alloc(count * sizeof(struct deferred_record));
+        pending->count = 0;
+        pending->next = d->deferred;
+        d->deferred = pending;
+    }
+    while(matched)
+    {
+        mdnsdr r = matched;
+        matched = r->matched;
+        if(pending)
+        {
+            struct deferred_record *slot = &pending->records[pending->count++];
+            slot->record = r;
+            slot->reply = r->reply;
+        }
+        r->matched = NULL;
+        r->reply = 0;
+    }
+}
+
+static void _continue_answers(mdnsd d, const jdns_address_t *addr,
+                              const jdns_response_t *resp, int more)
+{
+    struct deferred **link;
+    for(link = &d->deferred; *link; link = &(*link)->next)
+    {
+        struct deferred *pending = *link;
+        size_t i;
+        if(!pending->accepting || !jdns_address_cmp(pending->source, addr)
+           || pending->due <= _tv_ms(d->now))
+            continue;
+        for(i = pending->count; i > 0; --i)
+            if(_known_answer(resp, pending->records[i - 1].record))
+                pending->records[i - 1] = pending->records[--pending->count];
+        if(!pending->count)
+            _deferred_remove(link);
+        // A final packet does not extend the deadline. Keep accepting
+        // reordered fragments within the original suppression window.
+        else if(more)
+        {
+            uint64_t due = _deferred_deadline(d);
+            if(due > pending->due)
+                pending->due = due;
+        }
+        return;
+    }
+}
+
+static void _send_deferred(mdnsd d)
+{
+    struct deferred **link = &d->deferred;
+    while(*link)
+    {
+        struct deferred *pending = *link;
+        size_t i;
+        mdnsdr matched = NULL;
+        if(pending->due > _tv_ms(d->now))
+        {
+            link = &pending->next;
+            continue;
+        }
+        for(i = 0; i < pending->count; ++i)
+        {
+            mdnsdr r = pending->records[i].record;
+            if(!r->rr.ttl)
+                continue;
+            r->matched = matched;
+            matched = r;
+            r->reply = pending->records[i].reply;
+        }
+        _send_answers(d, NULL, pending->source, d->port, matched, pending->count);
+        _deferred_remove(link);
+    }
+}
+
+static void _answer_questions(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp,
+                              const jdns_address_t *addr, unsigned short port)
+{
+    mdnsdr matched = NULL;
+    size_t count = 0;
+    int i, legacy = port != d->port;
+
+    // A name can occur more than once (including overlapping ANY and typed
+    // questions). Decide once per record, after considering the whole packet.
+    for(i = 0; i < m->questions->count; ++i)
+    {
+        const jdns_packet_question_t *q = (jdns_packet_question_t *)m->questions->item[i];
+        int class = q->qclass & 0x7fff;
+        char *name = (char *)q->qname->data;
+        mdnsdr r, next;
+        if(class != d->class && class != 255)
+            continue;
+
+        for(r = _r_next(d, NULL, name, q->qtype); r; r = next)
+        {
+            int j, probe = 0;
+            next = _r_next(d, r, name, q->qtype);
+            if(!r->rr.ttl)
+                continue;
+            if(!legacy)
+            {
+                for(j = 0; j < resp->authorityCount; ++j)
+                {
+                    const jdns_rr_t *ns = resp->authorityRecords[j];
+                    if(ns->type != r->rr.type || !jdns_domain_cmp(ns->owner, r->rr.name))
+                        continue;
+                    probe = 1;
+                    break;
+                }
+            }
+            if(r->unique && r->unique < 5)
+                continue; // tentative data must never be returned, even to legacy clients
+            if(!r->reply)
+            {
+                if(!legacy && _known_answer(resp, r))
+                    continue;
+                r->matched = matched;
+                matched = r;
+                ++count;
+            }
+            r->reply |= (legacy || (q->qclass & 0x8000)) ? REPLY_QU : REPLY_QM;
+            if(probe)
+                r->reply |= REPLY_PROBE;
+        }
+    }
+
+    if(!legacy && m->opts.tc && !m->nscount)
+        _defer_answers(d, addr, matched, count);
+    else
+        _send_answers(d, m, addr, port, matched, count);
+}
+
 void mdnsd_in(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp, const jdns_address_t *addr, unsigned short int port)
 {
     int i;
-    mdnsdr r = 0;
-
     if(d->shutdown) return;
 
     mdnsd_expire(d);
 
     if(m->opts.qr == 0)
     {
+        if(!m->qdcount)
+        {
+            if(port == d->port && !m->nscount && resp->answerCount)
+                _continue_answers(d, addr, resp, m->opts.tc);
+            return;
+        }
+        if(d->probing && port == d->port && m->authorityRecords->count)
+            simultaneous_probes(d, m);
         _answer_questions(d, m, resp, addr, port);
         return;
     }
@@ -852,8 +1214,7 @@ void mdnsd_in(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp, cons
     for(i=0;i<resp->answerCount;i++)
     { // process each answer, check for a conflict, and cache
         jdns_rr_t *an = resp->answerRecords[i];
-        // A goodbye withdraws data; it does not assert competing ownership.
-        if(an->ttl && (r = _r_next(d,0,(char *)an->owner,an->type)) != 0 && r->unique && r->rr.ttl && !_a_match(an,&r->rr)) _conflict(d,r);
+        check_response_conflict(d, an);
         _cache(d,an);
     }
 
@@ -861,6 +1222,8 @@ void mdnsd_in(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp, cons
     for(i=0;i<resp->additionalCount;i++)
     {
         jdns_rr_t *an = resp->additionalRecords[i];
+        if(d->probing)
+            check_response_conflict(d, an);
         _cache(d,an);
     }
 }
@@ -1017,6 +1380,63 @@ static int _q_out(mdnsd d, jdns_packet_t *m)
     return m->questions->count;
 }
 
+static int probe_out(mdnsd d, jdns_packet_t *m)
+{
+    mdnsdr r, next;
+    uint64_t now = _tv_ms(d->now);
+    for(r = d->probing; r; r = next)
+    {
+        next = r->list;
+        if(r->probe_due > now)
+            continue;
+        if(r->unique == 4)
+        {
+            // The last response window closed 250 ms after probe three.
+            r->unique = 5;
+            _r_publish(d, r);
+            _published(d, r);
+            continue;
+        }
+
+        // One question and every proposed RR for this owner in the same
+        // packet. Another owner's retry delay must not affect this name.
+        _a_copyq(m->questions, r->rr.name, QTYPE_ANY, (unsigned short)(d->class | 0x8000));
+        for(next = _r_next(d, NULL, (char *)r->rr.name, QTYPE_ANY); next;
+            next = _r_next(d, next, (char *)r->rr.name, QTYPE_ANY))
+        {
+            if(next->unique && next->unique < 5)
+                _a_copy(m->authorityRecords, next->rr.name, next->rr.type, d->class, next->rr.ttl, &next->rr);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void mdnsd_probe_result(mdnsd d, const jdns_packet_t *m, int sent)
+{
+    const jdns_packet_question_t *q = m->questions->item[0];
+    char *name = (char *)q->qname->data;
+    mdnsdr r, next;
+    mygettimeofday(d, &d->now);
+    for(r = _r_next(d, NULL, name, QTYPE_ANY); r; r = next)
+    {
+        next = _r_next(d, r, name, QTYPE_ANY);
+        if(!r->unique || r->unique >= 5)
+            continue;
+        if(sent)
+        {
+            ++r->unique;
+            r->probe_due = _tv_ms(d->now) + 250;
+        }
+        else
+        {
+            // A group that cannot be encoded cannot establish ownership.
+            r->pubresult(-1, (char *)r->rr.name, r->rr.type, r->arg);
+            mdnsd_done(d, r);
+        }
+    }
+}
+
 int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short int *port)
 {
     mdnsdr r;
@@ -1024,7 +1444,7 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
     jdns_packet_t *m;
 
     mdnsd_expire(d);
-    //memset(m, 0, sizeof(struct message));
+    _send_deferred(d);
     m = jdns_packet_new();
 
     // defaults, multicast
@@ -1119,42 +1539,10 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
     m->opts.qr = 0;
     m->opts.aa = 0;
 
-    if(d->probing && _tvdiff(d->now,d->probe) <= 0)
+    if(d->probing && probe_out(d, m))
     {
-        mdnsdr last = 0;
-        for(r = d->probing; r != 0;)
-        { // scan probe list to ask questions and process published
-            if(r->unique == 4)
-            { // done probing, publish
-                mdnsdr next = r->list;
-                if(d->probing == r)
-                    d->probing = r->list;
-                else
-                    last->list = r->list;
-                r->list = 0;
-                r->unique = 5;
-                _r_publish(d,r);
-                _published(d,r);
-                r = next;
-                continue;
-            }
-            //message_qd(m, r->rr.name, r->rr.type, (unsigned short)d->class);
-            _a_copyq(m->questions, r->rr.name, r->rr.type, (unsigned short)d->class);
-            last = r;
-            r = r->list;
-        }
-        for(r = d->probing; r != 0; last = r, r = r->list)
-        { // scan probe list again to append our to-be answers
-            r->unique++;
-            _a_copy(m->authorityRecords, r->rr.name, r->rr.type, (unsigned short)d->class, r->rr.ttl, &r->rr);
-            ret++;
-        }
-        if(ret)
-        { // process probes again in the future
-            d->probe.tv_sec = d->now.tv_sec;
-            d->probe.tv_usec = d->now.tv_usec + 250000;
-            goto end;
-        }
+        ret = 1;
+        goto end;
     }
 
     ret = _q_out(d, m);
@@ -1171,6 +1559,7 @@ end:
 struct mytimeval *mdnsd_sleep(mdnsd d, int writable)
 {
     struct query *q;
+    mdnsdr r;
     uint64_t now, wake, delay;
 
     // Expiry must proceed even if a blocked writer prevented mdnsd_out().
@@ -1181,9 +1570,13 @@ struct mytimeval *mdnsd_sleep(mdnsd d, int writable)
     // cache expiry can make progress without I/O.
     if(writable)
     {
+        struct deferred *pending;
+        for(pending = d->deferred; pending; pending = pending->next)
+            wake = earlier(wake, pending->due);
         if(d->uanswers || d->a_now || d->known) wake = now;
         if(d->a_pause) wake = earlier(wake, _tv_ms(d->pause));
-        if(d->probing) wake = earlier(wake, _tv_ms(d->probe));
+        for(r = d->probing; r; r = r->list)
+            wake = earlier(wake, r->probe_due);
         if(d->a_publish) wake = earlier(wake, _tv_ms(d->publish));
         for(q = d->qlist; q; q = q->list)
             wake = earlier(wake, _q_deadline(d, q));
@@ -1274,26 +1667,18 @@ mdnsdr mdnsd_unique(mdnsd d, char *host, int type, long int ttl, void (*pubresul
     r->arg = arg;
     r->unique = 1;
     _r_push(&d->probing,r);
-    d->probe.tv_sec = d->now.tv_sec;
-    d->probe.tv_usec = d->now.tv_usec;
     return r;
 }
 
 void mdnsd_done(mdnsd d, mdnsdr r)
 {
-    mdnsdr cur;
     if(r->unique && r->unique < 5)
-    { // probing yet, zap from that list first!
-        if(d->probing == r) d->probing = r->list;
-        else {
-            for(cur=d->probing;cur->list != r;cur = cur->list);
-            cur->list = r->list;
-        }
+    {
         _r_done(d,r);
         return;
     }
     r->rr.ttl = 0;
-    _r_send(d,r);
+    _r_send(d, r, 0);
 }
 
 void mdnsd_set_raw(mdnsd d, mdnsdr r, char *data, int len)
