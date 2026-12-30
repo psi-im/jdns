@@ -8,6 +8,10 @@ if(NOT BUILD_SHARED_LIBS)
     add_test(NAME jdns-packet-labels COMMAND jdns-packet-labels-test)
 endif()
 
+add_executable(jdns-datagram-test unicast_datagram.c)
+target_link_libraries(jdns-datagram-test PRIVATE JDns::JDns)
+add_test(NAME jdns-datagram COMMAND jdns-datagram-test)
+
 add_executable(jdns-native-async-test native_async.c)
 target_link_libraries(jdns-native-async-test PRIVATE JDns::JDns)
 add_test(NAME jdns-native-async COMMAND jdns-native-async-test)

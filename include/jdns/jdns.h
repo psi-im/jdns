@@ -323,8 +323,10 @@ typedef struct jdns_callbacks
      * @brief Obtain the current resolver monotonic clock.
      * @param s Resolver session.
      * @param app User-supplied context from jdns_callbacks_t::app.
-     * @return Milliseconds since session start.
-     * @note Use a monotonic source; wall-clock adjustments can break timers.
+     * @return Low 32 bits of monotonic milliseconds since session start.
+     * @note JDNS extends wrapping counters internally. For long-running
+     * sessions, sample the clock at least once every 2^32 milliseconds
+     * (about 49 days) while timers are outstanding.
      */
     int (*time_now)(jdns_session_t *s, void *app);
 
@@ -514,7 +516,9 @@ JDNS_EXPORT int jdns_init_async_unicast(jdns_session_t *s, const jdns_async_call
  * @param size Response size.
  * @return 1 if accepted; 0 if cancelled, malformed or mismatched.
  * @note Only the query with the matching request ID and DNS header ID
- * can consume the reply. Response records are decoded by JDNS.
+ * and matching question can consume the reply. Resolve truncation in
+ * the transport before completion. A reply with TC set ends the request
+ * with JDNS_STATUS_ERROR and is never cached.
  */
 JDNS_EXPORT int jdns_async_complete(jdns_session_t *s, int request_id,
     const unsigned char *data, int size);
@@ -568,9 +572,10 @@ JDNS_EXPORT void jdns_probe(jdns_session_t *s);
 
 /**
  * @param s session
- * @param name the name to look up
+ * @param name DNS presentation name, with an optional trailing root dot.
  * @param rtype the record type
- * @return id of this operation
+ * @return Operation ID, or -1 for a null name or invalid session.
+ * @note An unencodable name or type queues a cancellable error event.
  */
 JDNS_EXPORT int jdns_query(jdns_session_t *s, const unsigned char *name, int rtype);
 

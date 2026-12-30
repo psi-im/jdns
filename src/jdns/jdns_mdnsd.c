@@ -143,35 +143,21 @@ void mdnsda_content_free(struct mdnsda_struct *rr)
         jdns_free(rr->rdname);
 }
 
-int _namehash(const char *s)
+static int _namehash_nocase(const char *s)
 {
     const unsigned char *name = (const unsigned char *)s;
     unsigned long h = 0;
 
     while (*name)
-    { /* do some fancy bitwanking on the string */
+    {
         unsigned long g;
-        h = (h << 4) + (unsigned long)(*name++);
+        h = (h << 4) + (unsigned long)jdns_ascii_lower(*name++);
         if ((g = (h & 0xF0000000UL))!=0)
             h ^= (g >> 24);
         h &= ~g;
     }
 
     return (int)h;
-}
-
-// case-insensitive hash
-int _namehash_nocase(const char *s)
-{
-    size_t n, len;
-    int hash;
-    char *low = jdns_strdup(s);
-    len = strlen(low);
-    for(n = 0; n < len; ++n)
-        low[n] = tolower(low[n]);
-    hash = _namehash(low);
-    jdns_free(low);
-    return hash;
 }
 
 // basic linked list and hash primitives

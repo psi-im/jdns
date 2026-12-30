@@ -66,20 +66,12 @@ unsigned char *jdns_copy_array(const unsigned char *src, int size)
 
 int jdns_domain_cmp(const unsigned char *a, const unsigned char *b)
 {
-    size_t n;
-    size_t len_a;
-
-    // case-insensitive compare
-    len_a = _ustrlen(a);
-    if(len_a != _ustrlen(b))
-        return 0;
-
-    for(n = 0; n < len_a; ++n)
+    while(*a && jdns_ascii_lower(*a) == jdns_ascii_lower(*b))
     {
-        if(tolower(a[n]) != tolower(b[n]))
-            return 0;
+        ++a;
+        ++b;
     }
-    return 1;
+    return *a == *b;
 }
 
 int jdns_sprintf_s(char *str, int n, const char *format, ...)

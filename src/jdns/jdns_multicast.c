@@ -234,7 +234,6 @@ query_t *_get_multicast_query(jdns_session_t *s, const unsigned char *qname, int
 
 int _multicast_query(jdns_session_t *s, const unsigned char *name, int qtype)
 {
-    unsigned char *qname;
     query_t *q;
     int req_id;
     jdns_string_t *str;
@@ -243,13 +242,9 @@ int _multicast_query(jdns_session_t *s, const unsigned char *name, int qtype)
     _debug_line(s, "query input: [%s]", str->data);
     jdns_string_delete(str);
 
-    // add a dot to the end if needed
-    qname = _fix_input(name);
-
-    q = _get_multicast_query(s, qname, qtype);
+    q = _get_multicast_query(s, name, qtype);
     req_id = get_next_req_id(s);
     query_add_req_id(q, req_id);
-    free(qname);
 
     // start the mdnsd_query if necessary
     if(q->step == 0)
@@ -318,7 +313,7 @@ void _multicast_pubresult(int result, char *name, int type, void *arg)
     for(n = 0; n < s->published->count; ++n)
     {
         published_item_t *i = (published_item_t *)s->published->item[n];
-        if(strcmp((char *)i->qname, name) == 0 && i->qtype == type)
+        if(jdns_domain_cmp(i->qname, (const unsigned char *)name) && i->qtype == type)
         {
             pub = i;
             break;
@@ -668,15 +663,12 @@ void _multicast_flush(jdns_session_t *s)
     }
 }
 
-int jdns_step_multicast(jdns_session_t *s, int now)
+int jdns_step_multicast(jdns_session_t *s)
 {
     int need_read, need_write, smallest_time;
     struct mytimeval *tv;
     jdns_packet_t *packet;
     int flags;
-
-    // not used
-    (void)now;
 
     need_read = 0;
     need_write = 0;
@@ -785,7 +777,7 @@ int jdns_step_multicast(jdns_session_t *s, int now)
 
             _print_packet(s, packet);
 
-            r = _packet2response(packet, 0, 0, 0x7fff);
+            r = mdns_packet_response(packet);
             _print_records(s, r, 0);
 
             mdnsd_in(s->mdns, packet, r, addr, (unsigned short)port);
