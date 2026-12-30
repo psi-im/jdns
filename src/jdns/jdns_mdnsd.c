@@ -24,6 +24,7 @@
 
 #include "jdns_mdnsd.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,8 +43,9 @@
 #define SPRIME 108
 // size of cache hash
 #define LPRIME 1009
-// brute force garbage cleanup frequency, rarely needed (daily default)
-#define GC 86400
+// Do not let an idle session sleep through a wrap of the application's clock.
+#define MAX_SLEEP_MS 86400000
+#define MAX_RETRY_MS 3600000
 
 // maximum number of items to cache.  if an attacker on the LAN advertises
 //   a million services, we don't want to crash our program trying to collect
@@ -52,45 +54,50 @@
 //   but he wouldn't succeed in running our program out of memory.
 #define MAX_CACHE 16384
 
-/* messy, but it's the best/simplest balance I can find at the moment
-Some internal data types, and a few hashes: querys, answers, cached, and records (published, unique and shared)
-Each type has different semantics for processing, both for timeouts, incoming, and outgoing I/O
-They inter-relate too, like records affect the querys they are relevant to
-Nice things about MDNS: we only publish once (and then ask asked), and only query once, then just expire records we've got cached
-*/
-
 struct query
 {
     char *name;
     int type;
-    unsigned long int nexttry;
-    int tries;
+    uint64_t nexttry;  // exponential discovery, separate from cache maintenance
+    uint64_t deadline; // earliest discovery/refresh, or zero if invalidated
+    uint64_t not_before;
+    unsigned int retry_ms;
+    int sending;
     int (*answer)(mdnsda, void *);
     void *arg;
     struct query *next, *list;
 };
 
+// Limit queued unicast datagrams if the transport is temporarily blocked.
+#define MAX_UNICAST 64
+
 struct unicast
 {
     int id;
-    char ipv6;
-    unsigned long int to;
-    unsigned char to6[16];
+    jdns_address_t *to;
     unsigned short int port;
-    mdnsdr r;
+    jdns_list_t *questions; // legacy replies only
+    mdnsdr *records;
+    size_t count;
     struct unicast *next;
 };
 
 struct cached
 {
     struct mdnsda_struct rr;
-    struct query *q;
-    struct cached *next;
+    uint64_t received, expires, refresh;
+    unsigned int stage;
+    int unique, retiring;
+    struct cached *next, *known_next;
 };
 
 struct mdnsdr_struct
 {
     struct mdnsda_struct rr;
+    uint64_t multicast_ms;
+    // Per-datagram scratch space, separate from the publication queues.
+    struct mdnsdr_struct *matched;
+    int reply;
     char unique; // # of checks performed to ensure
     int tries;
     void (*pubresult)(int, char *, int, void *);
@@ -101,30 +108,38 @@ struct mdnsdr_struct
 struct mdnsd_struct
 {
     char shutdown;
-    unsigned long int expireall, checkqlist;
+    uint64_t next_expiry;
+    struct cached *known; // pending Known-Answer list, borrowed from cache
     struct mytimeval now, sleep, pause, probe, publish;
     int class, frame;
     struct cached *cache[LPRIME];
     int cache_count;
     struct mdnsdr_struct *published[SPRIME], *probing, *a_now, *a_pause, *a_publish;
     struct unicast *uanswers;
+    int unicast_count;
     struct query *queries[SPRIME], *qlist;
-    int (*cb_time_now)(struct mdnsd_struct *dp, void *arg);
+    uint64_t (*cb_time_now)(struct mdnsd_struct *dp, void *arg);
     int (*cb_rand_int)(struct mdnsd_struct *dp, void *arg);
     void *cb_arg;
     int port;
 };
 
-void mygettimeofday(mdnsd d, struct mytimeval *tv)
+static uint64_t _tv_ms(struct mytimeval tv)
 {
-    //struct timeval t;
-    //gettimeofday(&t, 0);
-    //tv->tv_sec = t.tv_sec;
-    //tv->tv_usec = t.tv_usec;
+    // Addition to tv_usec in the responder can carry into the next second.
+    return tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
 
-    int msec = d->cb_time_now(d, d->cb_arg);
+static void mygettimeofday(mdnsd d, struct mytimeval *tv)
+{
+    uint64_t msec = d->cb_time_now(d, d->cb_arg);
     tv->tv_sec = msec / 1000;
     tv->tv_usec = (msec % 1000) * 1000;
+}
+
+static uint64_t earlier(uint64_t a, uint64_t b)
+{
+    return a < b ? a : b;
 }
 
 void query_free(struct query *q)
@@ -175,7 +190,7 @@ struct cached *_c_next(mdnsd d, struct cached *c, char *host, int type)
     if(c == 0) c = d->cache[_namehash_nocase(host) % LPRIME];
     else c = c->next;
     for(;c != 0; c = c->next)
-        if((type == c->rr.type || type == 255) && jdns_domain_cmp(c->rr.name, (unsigned char *)host))
+        if((type == c->rr.type || type == QTYPE_ANY) && jdns_domain_cmp(c->rr.name, (unsigned char *)host))
             return c;
     return 0;
 }
@@ -184,7 +199,7 @@ mdnsdr _r_next(mdnsd d, mdnsdr r, char *host, int type)
     if(r == 0) r = d->published[_namehash_nocase(host) % SPRIME];
     else r = r->next;
     for(;r != 0; r = r->next)
-        if(type == r->rr.type && jdns_domain_cmp(r->rr.name, (unsigned char *)host))
+        if((type == QTYPE_ANY || type == r->rr.type) && jdns_domain_cmp(r->rr.name, (unsigned char *)host))
             return r;
     return 0;
 }
@@ -216,32 +231,23 @@ int _a_match(const jdns_rr_t *r, mdnsda a)
 {
     if(r->type != a->type || !jdns_domain_cmp(r->owner, a->name))
         return 0;
-    if(r->type == JDNS_RTYPE_SRV)
-    {
-        if(jdns_domain_cmp(r->data.server->name, a->rdname)
-            && r->data.server->port == a->srv.port
+    if(a->rdname && (r->type == QTYPE_SRV || r->type == QTYPE_MX))
+        return jdns_domain_cmp(r->data.server->name, a->rdname)
             && r->data.server->priority == a->srv.priority
-            && r->data.server->weight == a->srv.weight
-        )
-            return 1;
-    }
-    else if(r->type == JDNS_RTYPE_PTR || r->type == JDNS_RTYPE_NS || r->type == JDNS_RTYPE_CNAME)
-    {
-        if(jdns_domain_cmp(r->data.name, a->rdname))
-            return 1;
-    }
-    else if(r->rdlength == a->rdlen && !memcmp(r->rdata, a->rdata, r->rdlength))
-        return 1;
-
-    return 0;
+            && (r->type == QTYPE_MX || (r->data.server->port == a->srv.port
+                                       && r->data.server->weight == a->srv.weight));
+    if(a->rdname && (r->type == QTYPE_PTR || r->type == QTYPE_NS || r->type == QTYPE_CNAME))
+        return jdns_domain_cmp(r->data.name, a->rdname);
+    return r->rdlength == a->rdlen
+        && (!r->rdlength || (a->rdata && !memcmp(r->rdata, a->rdata, r->rdlength)));
 }
 
-// compare time values easily
-int _tvdiff(struct mytimeval old, struct mytimeval new)
+// The responder only needs the sign. Avoid unsigned subtraction and narrowing
+// a long delay to an int number of microseconds.
+static int _tvdiff(struct mytimeval old, struct mytimeval new)
 {
-    int udiff = 0;
-    if(old.tv_sec != new.tv_sec) udiff = (new.tv_sec - old.tv_sec) * 1000000;
-    return (new.tv_usec - old.tv_usec) + udiff;
+    uint64_t a = _tv_ms(old), b = _tv_ms(new);
+    return (b > a) - (b < a);
 }
 
 // make sure not already on the list, then insert
@@ -312,54 +318,32 @@ void _r_send(mdnsd d, mdnsdr r)
         _r_push(&d->a_now,r);
         return;
     }
-    // set d->pause.tv_usec to random 20-120 msec
-    d->pause.tv_sec = d->now.tv_sec;
-    //d->pause.tv_usec = d->now.tv_usec + ((d->now.tv_usec % 100) + 20) * 1000;
-    d->pause.tv_usec = d->now.tv_usec;
-    d->pause.tv_usec += ((d->cb_rand_int(d, d->cb_arg) % 100) + 20) * 1000;
+    // Keep the original 20-120 ms deadline when aggregating more answers.
+    if(!d->a_pause)
+    {
+        d->pause = d->now;
+        d->pause.tv_usec += (((unsigned)d->cb_rand_int(d, d->cb_arg) % 101) + 20) * 1000;
+    }
     _r_unschedule(d, r);
     _r_push(&d->a_pause,r);
 }
 
-// create generic unicast response struct
-void _u_push(mdnsd d, mdnsdr r, int id, const jdns_address_t *addr, unsigned short int port)
+static void _u_pop(mdnsd d)
 {
-    struct unicast *u;
-    u = (struct unicast *)jdns_alloc(sizeof(struct unicast));
-    memset(u, 0, sizeof(struct unicast));
-    u->r = r;
-    u->id = id;
-    if(addr->isIpv6)
-    {
-        u->ipv6 = 1;
-        memcpy(u->to6, addr->addr.v6, 16);
-    }
-    else
-    {
-        u->ipv6 = 0;
-        u->to = addr->addr.v4;
-    }
-    u->port = port;
-    u->next = d->uanswers;
-    d->uanswers = u;
+    struct unicast *u = d->uanswers;
+    d->uanswers = u->next;
+    --d->unicast_count;
+    jdns_list_delete(u->questions);
+    jdns_address_delete(u->to);
+    jdns_free(u->records);
+    jdns_free(u);
 }
 
-void _q_reset(mdnsd d, struct query *q)
+static void _q_done(mdnsd d, struct query *q)
 {
-    struct cached *cur = 0;
-    q->nexttry = 0;
-    q->tries = 0;
-    while((cur = _c_next(d,cur,q->name,q->type)))
-        if(q->nexttry == 0 || cur->rr.ttl - 7 < q->nexttry) q->nexttry = cur->rr.ttl - 7;
-    if(q->nexttry != 0 && q->nexttry < d->checkqlist) d->checkqlist = q->nexttry;
-}
-
-void _q_done(mdnsd d, struct query *q)
-{ // no more query, update all it's cached entries, remove from lists
-    struct cached *c = 0;
     struct query *cur;
     int i = _namehash_nocase(q->name) % SPRIME;
-    while((c = _c_next(d,c,q->name,q->type))) c->q = 0;
+    d->known = 0;
     if(d->qlist == q) d->qlist = q->list;
     else {
         for(cur=d->qlist;cur->list != q;cur = cur->list);
@@ -376,19 +360,15 @@ void _q_done(mdnsd d, struct query *q)
 void _r_done(mdnsd d, mdnsdr r)
 { // buh-bye, remove from hash and free
     mdnsdr cur = 0;
-    struct unicast **queued = &d->uanswers;
+    struct unicast *u;
     int i = _namehash_nocase((char *)r->rr.name) % SPRIME;
     _r_unschedule(d, r);
-    while(*queued)
+    for(u = d->uanswers; u; u = u->next)
     {
-        if((*queued)->r == r)
-        {
-            struct unicast *old = *queued;
-            *queued = old->next;
-            jdns_free(old);
-        }
-        else
-            queued = &(*queued)->next;
+        size_t n;
+        for(n = 0; n < u->count; ++n)
+            if(u->records[n] == r)
+                u->records[n] = NULL;
     }
     if(d->published[i] == r) d->published[i] = r->next;
     else {
@@ -399,10 +379,23 @@ void _r_done(mdnsd d, mdnsdr r)
     jdns_free(r);
 }
 
-void _q_answer(mdnsd d, struct cached *c)
-{ // call the answer function with this cached entry
-    if(c->rr.ttl <= d->now.tv_sec) c->rr.ttl = 0;
-    if(c->q->answer(&c->rr,c->q->arg) == -1) _q_done(d, c->q);
+// Exact and ANY subscriptions may coexist. Never keep a subscriber pointer
+// in the cache: cancelling either query must not detach the other.
+static void _q_changed(mdnsd d, struct cached *c, int notify)
+{
+    struct query *q = d->queries[_namehash_nocase((char *)c->rr.name) % SPRIME];
+    while(q)
+    {
+        struct query *next = q->next;
+        if((q->type == c->rr.type || q->type == QTYPE_ANY)
+           && jdns_domain_cmp((unsigned char *)q->name, c->rr.name))
+        {
+            q->deadline = 0;
+            if(notify && q->answer(&c->rr, q->arg) == -1)
+                _q_done(d, q);
+        }
+        q = next;
+    }
 }
 
 void _conflict(mdnsd d, mdnsdr r)
@@ -417,99 +410,107 @@ void _published(mdnsd d, mdnsdr r)
     r->pubresult(1, (char *)r->rr.name,r->rr.type,r->arg);
 }
 
-void _c_expire(mdnsd d, struct cached **list)
-{ // expire any old entries in this list
-    struct cached *next, *cur = *list, *last = 0;
-    while(cur != 0)
-    {
-        next = cur->next;
-        if(d->now.tv_sec >= cur->rr.ttl)
-        {
-            if(last) last->next = next;
-            if(*list == cur) *list = next; // update list pointer if the first one expired
-            --(d->cache_count);
-            if(cur->q) _q_answer(d,cur);
-            mdnsda_content_free(&cur->rr);
-            jdns_free(cur);
-        }else{
-            last = cur;
-        }
-        cur = next;
-    }
-}
-
-// brute force expire any old cached records
-void _gc(mdnsd d)
+// At most one full sweep when an actual expiry deadline is reached. A
+// positive refresh may leave an earlier wake-up, never a late expiry.
+void mdnsd_expire(mdnsd d)
 {
     int i;
-    for(i=0;i<LPRIME;i++)
-        if(d->cache[i]) _c_expire(d,&d->cache[i]);
-    d->expireall = d->now.tv_sec + GC;
-}
+    uint64_t now;
+    mygettimeofday(d, &d->now);
+    now = _tv_ms(d->now);
+    if(now < d->next_expiry || d->shutdown)
+        return;
 
-struct cached *_find_exact(mdnsd d, const jdns_rr_t *r)
-{
-    struct cached *c = 0;
-    while(1)
+    d->next_expiry = UINT64_MAX;
+    for(i = 0; i < LPRIME; ++i)
     {
-        c = _c_next(d, c, (char *)r->owner, r->type);
-        if(!c)
-            break;
-        if(_a_match(r, &c->rr))
-            return c;
-    }
-    return 0;
-}
-
-void _cache(mdnsd d, const jdns_rr_t *r)
-{
-    struct cached *c;
-    int i = _namehash_nocase((char *)r->owner) % LPRIME;
-    struct cached *same_value;
-
-    // do we already have it?
-    //printf("cache: checking for entry: [%s] [%d]\n", r->owner, r->type);
-    same_value = _find_exact(d, r);
-    if(same_value)
-    {
-        //printf("already have entry of same value\n");
-    }
-
-    if(r->qclass == 32768 + d->class)
-    { // cache flush
-        // simulate removal of all records for this question,
-        //   except if the value hasn't changed
-        c = 0;
-        while((c = _c_next(d,c,(char *)r->owner,r->type)))
+        struct cached **link = &d->cache[i];
+        while(*link)
         {
-            if(c != same_value)
-                c->rr.ttl = 0;
+            struct cached *c = *link;
+            if(c->expires <= now)
+            {
+                *link = c->next;
+                --d->cache_count;
+                d->known = 0;
+                c->rr.ttl = c->rr.real_ttl = 0;
+                _q_changed(d, c, 1);
+                mdnsda_content_free(&c->rr);
+                jdns_free(c);
+            }
+            else
+            {
+                d->next_expiry = earlier(d->next_expiry, c->expires);
+                link = &c->next;
+            }
         }
-        _c_expire(d,&d->cache[i]);
-
-        // we may have expired same_value here, so check for it again
-        same_value = _find_exact(d, r);
     }
+}
 
-    if(r->ttl == 0)
-    { // process deletes
-        if(same_value)
-            same_value->rr.ttl = 0;
-        _c_expire(d,&d->cache[i]);
-        return;
-    }
-
-    if(same_value)
+// RFC 6762 section 5.2. Use the original receipt time for every retry so
+// scheduler delays do not shift expiry. A stage represents 80/85/90/95%.
+static void _c_schedule(mdnsd d, struct cached *c)
+{
+    if(c->stage < 4)
     {
-        //printf("updating ttl only\n");
+        unsigned int jitter = (unsigned int)d->cb_rand_int(d, d->cb_arg) % 21;
+        c->refresh = c->received + (uint64_t)c->rr.ttl * (800 + 50 * c->stage + jitter);
+    }
+    else
+        c->refresh = UINT64_MAX;
+}
 
-        // only update ttl (this code directly copied from below)
-        same_value->rr.ttl = d->now.tv_sec + (r->ttl / 2) + 8;
-        same_value->rr.real_ttl = r->ttl;
+// RFC 6762 sections 10.1 and 10.2. Neither repeated withdrawals nor a
+// cache-flush burst should extend an already shorter lifetime.
+static void _c_retire(mdnsd d, struct cached *c)
+{
+    c->expires = earlier(c->expires, _tv_ms(d->now) + 1000);
+    c->retiring = 1;
+    c->refresh = UINT64_MAX;
+    d->next_expiry = earlier(d->next_expiry, c->expires);
+    _q_changed(d, c, 0);
+}
+
+static void _c_refresh(mdnsd d, struct cached *c, const jdns_rr_t *r, int notify)
+{
+    c->rr.ttl = c->rr.real_ttl = r->ttl;
+    c->received = _tv_ms(d->now);
+    c->expires = c->received + (uint64_t)r->ttl * 1000;
+    c->unique = (r->qclass & 0x8000) != 0;
+    c->retiring = 0;
+    c->stage = 0;
+    _c_schedule(d, c);
+    d->next_expiry = earlier(d->next_expiry, c->expires);
+    _q_changed(d, c, notify);
+}
+
+static void _cache(mdnsd d, const jdns_rr_t *r)
+{
+    struct cached *c = 0, *same = 0;
+    int i = _namehash_nocase((char *)r->owner) % LPRIME;
+    uint64_t now = _tv_ms(d->now);
+
+    while((c = _c_next(d, c, (char *)r->owner, r->type)))
+    {
+        if(_a_match(r, &c->rr))
+            same = c;
+        else if(r->ttl > 0 && (r->qclass & 0x8000) && c->received + 1000 < now)
+            _c_retire(d, c);
+    }
+
+    if(r->ttl <= 0)
+    {
+        if(same)
+            _c_retire(d, same);
         return;
     }
 
-    //printf("cache: inserting entry:    [%s] [%d]\n", r->owner, r->type);
+    if(same)
+    {
+        _c_refresh(d, same, r, 0);
+        return;
+    }
+
     if(d->cache_count >= MAX_CACHE)
         return;
 
@@ -517,8 +518,6 @@ void _cache(mdnsd d, const jdns_rr_t *r)
     memset(c, 0, sizeof(struct cached));
     c->rr.name = (unsigned char *)jdns_strdup((char *)r->owner);
     c->rr.type = r->type;
-    c->rr.ttl = d->now.tv_sec + (r->ttl / 2) + 8; // XXX hack for now, BAD SPEC, start retrying just after half-waypoint, then expire
-    c->rr.real_ttl = r->ttl;
     c->rr.rdlen = r->rdlength;
     c->rr.rdata = jdns_copy_array(r->rdata, r->rdlength);
     switch(r->type)
@@ -531,6 +530,7 @@ void _cache(mdnsd d, const jdns_rr_t *r)
     case QTYPE_PTR:
         c->rr.rdname = (unsigned char *)jdns_strdup((const char *)r->data.name);
         break;
+    case QTYPE_MX:
     case QTYPE_SRV:
         c->rr.rdname = (unsigned char *)jdns_strdup((const char *)r->data.server->name);
         c->rr.srv.port = r->data.server->port;
@@ -540,16 +540,8 @@ void _cache(mdnsd d, const jdns_rr_t *r)
     }
     c->next = d->cache[i];
     d->cache[i] = c;
-    if((c->q = _q_next(d, 0, (char *)r->owner, r->type)))
-        _q_answer(d,c);
-    if(c->q && c->q->nexttry == 0)
-    {
-        //printf("cache insert, but nexttry == 0\n");
-        _q_reset(d,c->q);
-        if(d->checkqlist == 0)
-            d->checkqlist = c->q->nexttry;
-        //printf("after reset: q->nexttry=%d d->checkqlist=%d\n", c->q->nexttry, d->checkqlist);
-    }
+    ++d->cache_count;
+    _c_refresh(d, c, r, 1);
 }
 
 /*
@@ -589,7 +581,7 @@ void _a_copy(jdns_list_t *dest, unsigned char *name, unsigned short type, unsign
         ip = htonl(a->ip);
         jdns_packet_resource_add_bytes(r, (unsigned char *)&ip, 4);
     }
-    else if(a->type == QTYPE_SRV)
+    else if(a->type == QTYPE_SRV || a->type == QTYPE_MX)
     {
         unsigned short priority, weight, port;
         jdns_string_t *name;
@@ -599,8 +591,11 @@ void _a_copy(jdns_list_t *dest, unsigned char *name, unsigned short type, unsign
         name = jdns_string_new();
         jdns_string_set_cstr(name, (const char *)a->rdname);
         jdns_packet_resource_add_bytes(r, (unsigned char *)&priority, 2);
-        jdns_packet_resource_add_bytes(r, (unsigned char *)&weight, 2);
-        jdns_packet_resource_add_bytes(r, (unsigned char *)&port, 2);
+        if(a->type == QTYPE_SRV)
+        {
+            jdns_packet_resource_add_bytes(r, (unsigned char *)&weight, 2);
+            jdns_packet_resource_add_bytes(r, (unsigned char *)&port, 2);
+        }
         jdns_packet_resource_add_name(r, name);
         jdns_string_delete(name);
     }
@@ -636,24 +631,29 @@ int _r_out(mdnsd d, struct message *m, mdnsdr *list)
 }
 */
 
+static void _multicast_answer(mdnsd d, jdns_packet_t *m, mdnsdr r)
+{
+    unsigned short class = r->unique ? d->class | 0x8000 : d->class;
+    _a_copy(m->answerRecords, r->rr.name, r->rr.type, class, r->rr.ttl, &r->rr);
+    r->multicast_ms = _tv_ms(d->now);
+}
+
 int _r_out(mdnsd d, jdns_packet_t *m, mdnsdr *list)
 { // copy a published record into an outgoing message
     mdnsdr r; //, next;
     int ret = 0;
     while((r = *list) != 0)
     {
-        unsigned short class;
         *list = r->list;
         ret++;
-        class = r->unique ? d->class | 0x8000 : d->class;
-        _a_copy(m->answerRecords, r->rr.name, r->rr.type, class, r->rr.ttl, &r->rr);
+        _multicast_answer(d, m, r);
         if(r->rr.ttl == 0) _r_done(d,r);
     }
     return ret;
 }
 
 
-mdnsd mdnsd_new(int qclass, int frame, int port, int (*time_now)(mdnsd d, void *arg), int (*rand_int)(mdnsd d, void *arg), void *arg)
+mdnsd mdnsd_new(int qclass, int frame, int port, uint64_t (*time_now)(mdnsd d, void *arg), int (*rand_int)(mdnsd d, void *arg), void *arg)
 {
     //int i;
     mdnsd d;
@@ -663,7 +663,7 @@ mdnsd mdnsd_new(int qclass, int frame, int port, int (*time_now)(mdnsd d, void *
     d->cb_rand_int = rand_int;
     d->cb_arg = arg;
     mygettimeofday(d, &d->now);
-    d->expireall = d->now.tv_sec + GC;
+    d->next_expiry = UINT64_MAX;
     d->class = qclass;
     d->frame = frame;
     d->cache_count = 0;
@@ -728,11 +728,7 @@ void mdnsd_free(mdnsd d)
     }
 
     while(d->uanswers)
-    {
-        struct unicast *u = d->uanswers;
-        d->uanswers = u->next;
-        jdns_free(u);
-    }
+        _u_pop(d);
 
     for(i = 0; i < SPRIME; ++i)
     {
@@ -747,6 +743,120 @@ void mdnsd_free(mdnsd d)
     jdns_free(d);
 }
 
+enum { REPLY_QM = 1, REPLY_QU = 2, REPLY_PROBE = 4 };
+
+static int _known_answer(const jdns_response_t *resp, mdnsdr r)
+{
+    int i;
+    // Round up for odd lifetimes (RFC 6762 section 7.1).
+    unsigned long half = r->rr.ttl / 2 + r->rr.ttl % 2;
+    for(i = 0; i < resp->answerCount; ++i)
+    {
+        const jdns_rr_t *an = resp->answerRecords[i];
+        if(an->ttl > 0 && (unsigned long)an->ttl >= half && _a_match(an, &r->rr))
+            return 1;
+    }
+    return 0;
+}
+
+static void _answer_questions(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp,
+                              const jdns_address_t *addr, unsigned short port)
+{
+    mdnsdr matched = NULL;
+    size_t count = 0;
+    struct unicast *u = NULL;
+    int i, legacy = port != d->port;
+
+    // A name can occur more than once (including overlapping ANY and typed
+    // questions). Decide once per record, after considering the whole packet.
+    for(i = 0; i < m->questions->count; ++i)
+    {
+        const jdns_packet_question_t *q = (jdns_packet_question_t *)m->questions->item[i];
+        int class = q->qclass & 0x7fff;
+        char *name = (char *)q->qname->data;
+        mdnsdr r, next;
+        if(class != d->class && class != 255)
+            continue;
+
+        for(r = _r_next(d, NULL, name, q->qtype); r; r = next)
+        {
+            int j, probe = 0, conflict = 0;
+            next = _r_next(d, r, name, q->qtype);
+            if(!r->rr.ttl)
+                continue;
+            if(!legacy)
+            {
+                for(j = 0; j < resp->authorityCount; ++j)
+                {
+                    const jdns_rr_t *ns = resp->authorityRecords[j];
+                    if(ns->type != r->rr.type || !jdns_domain_cmp(ns->owner, r->rr.name))
+                        continue;
+                    probe = 1;
+                    if(!_a_match(ns, &r->rr))
+                        conflict = 1;
+                }
+            }
+            if(r->unique && r->unique < 5)
+            {
+                if(conflict)
+                    _conflict(d, r);
+                continue; // tentative data must never be returned, even to legacy clients
+            }
+            if(!r->reply)
+            {
+                if(!legacy && _known_answer(resp, r))
+                    continue;
+                r->matched = matched;
+                matched = r;
+                ++count;
+            }
+            r->reply |= (legacy || (q->qclass & 0x8000)) ? REPLY_QU : REPLY_QM;
+            if(probe)
+                r->reply |= REPLY_PROBE;
+        }
+    }
+
+    while(matched)
+    {
+        mdnsdr r = matched;
+        int reply = r->reply;
+        uint64_t elapsed = _tv_ms(d->now) - r->multicast_ms;
+        int multicast = reply & REPLY_QM;
+        int unicast = reply & REPLY_QU;
+        matched = r->matched;
+        r->matched = NULL;
+        r->reply = 0;
+
+        // A normal QU can refresh all peers when the last multicast was
+        // at least a quarter TTL ago. A QU probe always needs a direct reply.
+        if(!legacy && !(reply & REPLY_PROBE) &&
+           (!r->tries || elapsed >= (uint64_t)r->rr.ttl * 250))
+            multicast = 1;
+        if(multicast && (!r->tries || elapsed >= ((reply & REPLY_PROBE) ? 250u : 1000u)))
+        {
+            _r_send(d, r);
+            if(!(reply & REPLY_PROBE))
+                unicast = 0;
+        }
+        if(!unicast || (!u && d->unicast_count >= MAX_UNICAST))
+            continue;
+        if(!u)
+        {
+            u = alloc_type(struct unicast);
+            u->id = m->id;
+            u->to = jdns_address_copy(addr);
+            u->port = port;
+            u->questions = legacy ? jdns_list_copy(m->questions) : NULL;
+            u->records = (mdnsdr *)jdns_alloc(count * sizeof(mdnsdr));
+            u->count = 0;
+            u->next = d->uanswers;
+            d->uanswers = u;
+            ++d->unicast_count;
+        }
+        u->records[u->count++] = r;
+    }
+}
+
 void mdnsd_in(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp, const jdns_address_t *addr, unsigned short int port)
 {
     int i;
@@ -754,48 +864,11 @@ void mdnsd_in(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp, cons
 
     if(d->shutdown) return;
 
-    mygettimeofday(d, &d->now);
+    mdnsd_expire(d);
 
     if(m->opts.qr == 0)
     {
-        for(i=0;i<m->questions->count;i++)
-        { // process each query
-            jdns_packet_question_t *pq = (jdns_packet_question_t *)m->questions->item[i];
-
-            if(pq->qclass != d->class || (r = _r_next(d,0,(char *)pq->qname->data,pq->qtype)) == 0) continue;
-
-            // send the matching unicast reply
-            if(port != d->port) _u_push(d,r,m->id,addr,port);
-
-            for(;r != 0; r = _r_next(d,r,(char *)pq->qname->data,pq->qtype))
-            { // check all of our potential answers
-                int j;
-                if(r->unique && r->unique < 5)
-                { // probing state, check for conflicts
-                    for(j=0;j<resp->authorityCount;j++)
-                    { // check all to-be answers against our own
-                        jdns_rr_t *ns = resp->authorityRecords[j];
-                        if(pq->qtype != ns->type || !jdns_domain_cmp(pq->qname->data, ns->owner)) continue;
-                        if(!_a_match(ns,&r->rr))
-                        {
-                            _conflict(d,r); // answer isn't ours, conflict!
-
-                            // r is invalid after conflict, start all over
-                            r = 0;
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                for(j=0;j<resp->answerCount;j++)
-                { // check the known answers for this question
-                    jdns_rr_t *an = resp->answerRecords[j];
-                    if(pq->qtype != an->type || !jdns_domain_cmp(pq->qname->data, an->owner)) continue;
-                    if(_a_match(an,&r->rr)) break; // they already have this answer
-                }
-                if(j == resp->answerCount) _r_send(d,r);
-            }
-        }
+        _answer_questions(d, m, resp, addr, port);
         return;
     }
 
@@ -803,7 +876,7 @@ void mdnsd_in(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp, cons
     { // process each answer, check for a conflict, and cache
         jdns_rr_t *an = resp->answerRecords[i];
         // A goodbye withdraws data; it does not assert competing ownership.
-        if(an->ttl && (r = _r_next(d,0,(char *)an->owner,an->type)) != 0 && r->unique && _a_match(an,&r->rr) == 0) _conflict(d,r);
+        if(an->ttl && (r = _r_next(d,0,(char *)an->owner,an->type)) != 0 && r->unique && r->rr.ttl && !_a_match(an,&r->rr)) _conflict(d,r);
         _cache(d,an);
     }
 
@@ -815,13 +888,165 @@ void mdnsd_in(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp, cons
     }
 }
 
+// Discovery and cache refresh have independent schedules. Only rescan
+// records when a matching answer changed or we actually asked the question.
+static uint64_t _q_deadline(mdnsd d, struct query *q)
+{
+    struct cached *c = 0;
+    uint64_t refresh = UINT64_MAX;
+    int unique = 0;
+
+    if(q->deadline)
+        return q->deadline;
+
+    while((c = _c_next(d, c, q->name, q->type)))
+    {
+        if(c->unique && q->type != QTYPE_ANY)
+            unique = 1;
+        refresh = earlier(refresh, c->refresh);
+    }
+
+    if(unique)
+        q->nexttry = UINT64_MAX;
+    else if(q->nexttry == UINT64_MAX)
+    {
+        unsigned int delay = 20 + (unsigned int)d->cb_rand_int(d, d->cb_arg) % 101;
+        q->nexttry = _tv_ms(d->now) + delay;
+        q->retry_ms = 1000;
+    }
+
+    q->deadline = earlier(q->nexttry, refresh);
+    if(q->deadline < q->not_before)
+        q->deadline = q->not_before;
+    return q->deadline;
+}
+
+// The Known-Answer TTL is the remaining lifetime, rounded down. Exclude
+// answers with less than half their original TTL (RFC 6762 section 7.1).
+static unsigned long _c_known_ttl(struct cached *c, uint64_t now)
+{
+    unsigned long ttl;
+    if(c->retiring || c->expires <= now)
+        return 0;
+    ttl = (unsigned long)((c->expires - now) / 1000);
+    return ttl >= (c->rr.ttl + 1) / 2 ? ttl : 0;
+}
+
+static void _q_known(mdnsd d, jdns_packet_t *m, int budget)
+{
+    while(d->known)
+    {
+        struct cached *c = d->known;
+        struct mdnsda_struct rr = c->rr;
+        unsigned long ttl = _c_known_ttl(c, _tv_ms(d->now));
+        int size = (int)strlen((char *)rr.name) + 1 + 10;
+        if(rr.rdname)
+        {
+            // Compression offsets in the received RDATA belong to a different
+            // packet. Re-encode embedded names using the outgoing dictionary.
+            rr.rdata = 0;
+            size += (int)strlen((char *)rr.rdname) + 1;
+            if(rr.type == QTYPE_SRV) size += 6;
+            if(rr.type == QTYPE_MX) size += 2;
+        }
+        else
+            size += rr.rdlen;
+
+        if(ttl && size <= d->frame - 12)
+        {
+            if(size > budget)
+            {
+                // Section 7.2: continue the list in a questionless query.
+                m->opts.tc = 1;
+                return;
+            }
+            _a_copy(m->answerRecords, rr.name, rr.type, (unsigned short)d->class, ttl, &rr);
+            budget -= size;
+        }
+        d->known = c->known_next;
+    }
+}
+
+static int _q_out(mdnsd d, jdns_packet_t *m)
+{
+    struct query *q;
+    uint64_t now = _tv_ms(d->now);
+    int budget = d->frame - 12;
+    if(d->known)
+    {
+        _q_known(d, m, budget);
+        return m->answerRecords->count;
+    }
+
+    // Budget uncompressed wire lengths. Questions that did not fit are
+    // still due on the next call and do not advance their retry timers.
+    for(q = d->qlist; q; q = q->list)
+    {
+        q->sending = 0;
+        if(_q_deadline(d, q) <= now)
+        {
+            // Escaped presentation names can be longer than the 255-byte
+            // wire maximum. Never defer such a name forever on an empty frame.
+            size_t length = strlen(q->name);
+            int size = (length < 255 ? (int)length + 1 : 255) + 4;
+            if(size <= budget)
+            {
+                q->sending = 1;
+                budget -= size;
+            }
+        }
+    }
+
+    for(q = d->qlist; q; q = q->list)
+    {
+        struct cached *c = 0;
+        struct query *any;
+        if(!q->sending)
+            continue;
+        if(q->nexttry <= now)
+        {
+            q->nexttry = now + q->retry_ms;
+            q->retry_ms = q->retry_ms * 2 < MAX_RETRY_MS ? q->retry_ms * 2 : MAX_RETRY_MS;
+        }
+        q->not_before = now + 1000;
+        q->deadline = 0;
+
+        // A single ANY question already covers the matching exact type.
+        any = _q_next(d, 0, q->name, QTYPE_ANY);
+        if(any && any != q && any->sending)
+            continue;
+
+        _a_copyq(m->questions, (unsigned char *)q->name, (unsigned short)q->type, (unsigned short)d->class);
+        while((c = _c_next(d, c, q->name, q->type)))
+        {
+            if(c->refresh <= now)
+            {
+                // Skip missed refresh windows rather than sending a burst
+                // when an application resumes after a long pause.
+                do {
+                    ++c->stage;
+                    _c_schedule(d, c);
+                } while(c->refresh <= now);
+                _q_changed(d, c, 0);
+            }
+            if(_c_known_ttl(c, now))
+            {
+                c->known_next = d->known;
+                d->known = c;
+            }
+        }
+    }
+    _q_known(d, m, budget);
+    return m->questions->count;
+}
+
 int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short int *port)
 {
     mdnsdr r;
     int ret = 0;
     jdns_packet_t *m;
 
-    mygettimeofday(d, &d->now);
+    mdnsd_expire(d);
     //memset(m, 0, sizeof(struct message));
     m = jdns_packet_new();
 
@@ -832,23 +1057,44 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
     m->opts.qr = 1;
     m->opts.aa = 1;
 
-    if(d->uanswers)
-    { // send out individual unicast answers
+    while(d->uanswers)
+    {
         struct unicast *u = d->uanswers;
-        d->uanswers = u->next;
-        *port = u->port;
-        // *ip = u->to;
-        *addr = jdns_address_new();
-        if(u->ipv6)
-            jdns_address_set_ipv6(*addr, u->to6);
-        else
-            jdns_address_set_ipv4(*addr, u->to);
-        m->id = u->id;
-        _a_copyq(m->questions, u->r->rr.name, u->r->rr.type, (unsigned short)d->class);
-        _a_copy(m->answerRecords, u->r->rr.name, u->r->rr.type, (unsigned short)d->class, u->r->rr.ttl, &u->r->rr);
-        jdns_free(u);
-        ret = 1;
-        goto end;
+        size_t i;
+        for(i = 0; i < u->count; ++i)
+        {
+            unsigned short class = d->class;
+            unsigned long ttl;
+            r = u->records[i];
+            if(!r || !r->rr.ttl)
+                continue; // withdrawn since the request
+            ttl = r->rr.ttl;
+            if(u->questions)
+            {
+                if(ttl > 10)
+                    ttl = 10;
+            }
+            else if(r->unique)
+                class |= 0x8000;
+            _a_copy(m->answerRecords, r->rr.name, r->rr.type, class, ttl, &r->rr);
+            ++ret;
+        }
+        if(ret)
+        {
+            *port = u->port;
+            *addr = u->to;
+            u->to = NULL;
+            if(u->questions)
+            {
+                m->id = u->id;
+                jdns_list_delete(m->questions);
+                m->questions = u->questions;
+                u->questions = NULL;
+            }
+        }
+        _u_pop(d);
+        if(ret)
+            goto end;
     }
 
 //printf("OUT: probing %X now %X pause %X publish %X\n",d->probing,d->a_now,d->a_pause,d->a_publish);
@@ -861,11 +1107,9 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
         mdnsdr next, cur = d->a_publish, last = 0;
         while(cur /*&& message_packet_len(m) + _rr_len(&cur->rr) < d->frame*/ )
         {
-            unsigned short class;
             next = cur->list;
             ret++; cur->tries++;
-            class = cur->unique ? d->class | 0x8000 : d->class;
-            _a_copy(m->answerRecords, cur->rr.name, cur->rr.type, class, cur->rr.ttl, &cur->rr);
+            _multicast_answer(d, m, cur);
 
             if(cur->rr.ttl != 0 && cur->tries < 4)
             {
@@ -936,45 +1180,7 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
         }
     }
 
-    if(d->checkqlist && d->now.tv_sec >= d->checkqlist)
-    { // process qlist for retries or expirations
-        struct query *q;
-        struct cached *c;
-        unsigned long int nextbest = 0;
-
-        // ask questions first, track nextbest time
-        for(q = d->qlist; q != 0; q = q->list)
-            if(q->nexttry > 0 && q->nexttry <= d->now.tv_sec && q->tries < 3)
-                _a_copyq(m->questions, (unsigned char *)q->name, (unsigned short)q->type, (unsigned short)d->class);
-            else if(q->nexttry > 0 && (nextbest == 0 || q->nexttry < nextbest))
-                nextbest = q->nexttry;
-
-        // include known answers, update questions
-        for(q = d->qlist; q != 0; q = q->list)
-        {
-            if(q->nexttry == 0 || q->nexttry > d->now.tv_sec) continue;
-            if(q->tries == 3)
-            { // done retrying, expire and reset
-                _c_expire(d,&d->cache[_namehash_nocase(q->name) % LPRIME]);
-                _q_reset(d,q);
-                continue;
-            }
-            ret++;
-            q->nexttry = d->now.tv_sec + ++q->tries;
-            if(nextbest == 0 || q->nexttry < nextbest)
-                nextbest = q->nexttry;
-            // if room, add all known good entries
-            c = 0;
-            while((c = _c_next(d,c,q->name,q->type)) != 0 && c->rr.ttl > d->now.tv_sec + 8 /* && message_packet_len(m) + _rr_len(&c->rr) < d->frame */)
-            {
-                _a_copy(m->answerRecords, (unsigned char *)q->name, (unsigned short)q->type, (unsigned short)d->class, (unsigned long int)(c->rr.ttl - d->now.tv_sec), &c->rr);
-            }
-        }
-        d->checkqlist = nextbest;
-    }
-
-    if(d->now.tv_sec > d->expireall)
-        _gc(d);
+    ret = _q_out(d, m);
 
 end:
     if(ret)
@@ -987,43 +1193,24 @@ end:
 
 struct mytimeval *mdnsd_sleep(mdnsd d)
 {
-    int sec, usec;
-    //mdnsdr r;
-    d->sleep.tv_sec = d->sleep.tv_usec = 0;
-    #define RET while(d->sleep.tv_usec > 1000000) {d->sleep.tv_sec++;d->sleep.tv_usec -= 1000000;} return &d->sleep;
+    struct query *q;
+    uint64_t now, wake, delay;
 
-    // first check for any immediate items to handle
-    if(d->uanswers || d->a_now) return &d->sleep;
+    // Expiry must proceed even if a blocked writer prevented mdnsd_out().
+    mdnsd_expire(d);
+    now = _tv_ms(d->now);
+    wake = earlier(now + MAX_SLEEP_MS, d->next_expiry);
+    if(d->uanswers || d->a_now || d->known) wake = now;
+    if(d->a_pause) wake = earlier(wake, _tv_ms(d->pause));
+    if(d->probing) wake = earlier(wake, _tv_ms(d->probe));
+    if(d->a_publish) wake = earlier(wake, _tv_ms(d->publish));
+    for(q = d->qlist; q; q = q->list)
+        wake = earlier(wake, _q_deadline(d, q));
 
-    mygettimeofday(d, &d->now);
-
-    if(d->a_pause)
-    { // then check for paused answers
-        if((usec = _tvdiff(d->now,d->pause)) > 0) d->sleep.tv_usec = usec;
-        RET;
-    }
-
-    if(d->probing)
-    { // now check for probe retries
-        if((usec = _tvdiff(d->now,d->probe)) > 0) d->sleep.tv_usec = usec;
-        RET;
-    }
-
-    if(d->a_publish)
-    { // now check for publish retries
-        if((usec = _tvdiff(d->now,d->publish)) > 0) d->sleep.tv_usec = usec;
-        RET;
-    }
-
-    if(d->checkqlist)
-    { // also check for queries with known answer expiration/retry
-        if((sec = d->checkqlist - d->now.tv_sec) > 0) d->sleep.tv_sec = sec;
-        RET;
-    }
-
-    // last resort, next gc expiration
-    if((sec = d->expireall - d->now.tv_sec) > 0) d->sleep.tv_sec = sec;
-    RET;
+    delay = wake > now ? wake - now : 0;
+    d->sleep.tv_sec = delay / 1000;
+    d->sleep.tv_usec = (delay % 1000) * 1000;
+    return &d->sleep;
 }
 
 void mdnsd_query(mdnsd d, char *host, int type, int (*answer)(mdnsda a, void *arg), void *arg)
@@ -1032,7 +1219,7 @@ void mdnsd_query(mdnsd d, char *host, int type, int (*answer)(mdnsda a, void *ar
     int i = _namehash_nocase(host) % SPRIME;
     if(!(q = _q_next(d,0,host,type)))
     {
-        struct cached *cur = 0;
+        mdnsda a = 0;
         if(!answer) return;
         q = (struct query *)jdns_alloc(sizeof(struct query));
         memset(q, 0, sizeof(struct query));
@@ -1043,14 +1230,17 @@ void mdnsd_query(mdnsd d, char *host, int type, int (*answer)(mdnsda a, void *ar
         d->qlist = d->queries[i] = q;
         q->answer = answer;
         q->arg = arg;
-        while((cur = _c_next(d,cur,q->name,q->type)))
+        q->nexttry = UINT64_MAX;
+        while((a = mdnsd_list(d, host, type, a)))
         {
-            cur->q = q; // any cached entries should be associated
-            _q_answer(d,cur); // and reported!
+            if(answer(a, arg) == -1)
+            {
+                _q_done(d, q);
+                return;
+            }
         }
-        _q_reset(d,q);
-        q->nexttry = d->checkqlist = d->now.tv_sec; // new questin, immediately send out
-    return;
+        _q_deadline(d, q);
+        return;
     }
     if(!answer)
     { // no answer means we don't care anymore
@@ -1063,7 +1253,21 @@ void mdnsd_query(mdnsd d, char *host, int type, int (*answer)(mdnsda a, void *ar
 
 mdnsda mdnsd_list(mdnsd d, char *host, int type, mdnsda last)
 {
-    return (mdnsda)_c_next(d,(struct cached *)last,host,type);
+    struct cached *c = (struct cached *)last;
+    uint64_t now;
+    if(!last)
+        mygettimeofday(d, &d->now);
+    now = _tv_ms(d->now);
+    while((c = _c_next(d, c, host, type)))
+    {
+        if(c->expires > now)
+        {
+            // Round up so a live entry never looks like a goodbye.
+            c->rr.real_ttl = (unsigned long)((c->expires - now + 999) / 1000);
+            return &c->rr;
+        }
+    }
+    return 0;
 }
 
 mdnsdr mdnsd_shared(mdnsd d, char *host, int type, long int ttl)
@@ -1112,8 +1316,9 @@ void mdnsd_done(mdnsd d, mdnsdr r)
 
 void mdnsd_set_raw(mdnsd d, mdnsdr r, char *data, int len)
 {
-    if(r->rr.rdata)
-        jdns_free(r->rr.rdata);
+    jdns_free(r->rr.rdname);
+    r->rr.rdname = NULL;
+    jdns_free(r->rr.rdata);
     r->rr.rdata = jdns_copy_array((unsigned char*)data, len);
     r->rr.rdlen = len;
     _r_publish(d,r);
@@ -1126,6 +1331,9 @@ void mdnsd_set_ttl(mdnsdr r, unsigned long ttl)
 
 void mdnsd_set_host(mdnsd d, mdnsdr r, char *name)
 {
+    jdns_free(r->rr.rdata);
+    r->rr.rdata = NULL;
+    r->rr.rdlen = 0;
     jdns_free(r->rr.rdname);
     r->rr.rdname = (unsigned char *)jdns_strdup(name);
     _r_publish(d,r);

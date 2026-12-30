@@ -421,7 +421,7 @@ static int writelabel(const jdns_string_t *name, int at, int left, unsigned char
 
     ref = *bufp - at;
     refsize = at + left;
-    for(n = 0; label[n]; n += label[n] + 1)
+    for(n = 0; lookup && label[n]; n += label[n] + 1)
     {
         for(i = 0; i < lookup->count; ++i)
         {
@@ -456,7 +456,7 @@ static int writelabel(const jdns_string_t *name, int at, int left, unsigned char
     *bufp += len;
 
     // for each new label, store its location for future compression
-    for(n = 0; l[n]; n += l[n] + 1)
+    for(n = 0; lookup && l[n]; n += l[n] + 1)
     {
         jdns_string_t *str;
         jdns_packet_label_t *pl;
@@ -765,7 +765,8 @@ error:
     return 0;
 }
 
-static int append_rrsection(const jdns_list_t *src, int at, int left, unsigned char **bufp, jdns_list_t *lookup)
+static int append_rrsection(const jdns_list_t *src, int at, int left, unsigned char **bufp,
+                            jdns_list_t *lookup, int legacy)
 {
     unsigned char *buf, *start, *last, *rdlengthp;
     int n, i;
@@ -805,7 +806,10 @@ static int append_rrsection(const jdns_list_t *src, int at, int left, unsigned c
             }
             else // JDNS_PACKET_WRITE_NAME
             {
-                if(!writelabel(write->value, (int)(buf - start), (int)(last - buf), &buf, lookup))
+                // RFC 6762 section 18.14 forbids compressing the SRV target in
+                // a legacy reply. Its owner may still use compression.
+                jdns_list_t *names = legacy && r->qtype == JDNS_RTYPE_SRV ? NULL : lookup;
+                if(!writelabel(write->value, (int)(buf - start), (int)(last - buf), &buf, names))
                     goto error;
             }
         }
@@ -999,6 +1003,8 @@ int jdns_packet_export(jdns_packet_t *a, int maxsize)
     unsigned char c;
     int size;
     jdns_list_t *lookup = 0; // to hold jdns_packet_label_t
+    // mDNS replies have an empty question section. Legacy replies echo it.
+    int legacy = a->opts.qr && a->questions->count;
 
     // clear out any existing raw data before we begin
     if(a->raw_data)
@@ -1054,11 +1060,11 @@ int jdns_packet_export(jdns_packet_t *a, int maxsize)
 
     if(!append_qsection(a->questions, (int)(buf - block), (int)(last - buf), &buf, lookup))
         goto error;
-    if(!append_rrsection(a->answerRecords, (int)(buf - block), (int)(last - buf), &buf, lookup))
+    if(!append_rrsection(a->answerRecords, (int)(buf - block), (int)(last - buf), &buf, lookup, legacy))
         goto error;
-    if(!append_rrsection(a->authorityRecords, (int)(buf - block), (int)(last - buf), &buf, lookup))
+    if(!append_rrsection(a->authorityRecords, (int)(buf - block), (int)(last - buf), &buf, lookup, legacy))
         goto error;
-    if(!append_rrsection(a->additionalRecords, (int)(buf - block), (int)(last - buf), &buf, lookup))
+    if(!append_rrsection(a->additionalRecords, (int)(buf - block), (int)(last - buf), &buf, lookup, legacy))
         goto error;
 
     // done with all sections

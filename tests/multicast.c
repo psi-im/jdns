@@ -7,6 +7,7 @@
 #undef NDEBUG // Test invariants must remain active in CMake Release builds.
 #endif
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,9 +18,15 @@ typedef struct {
     int binds;
     int unbinds;
     int sends;
+    int sent_known;
+    int truncated_queries;
     int reads;
     int fail_writes;
     int last_destination_port;
+    unsigned long last_destination;
+    int source_port;
+    int ipv6;
+    unsigned char last_destination6[16];
     int bind_multicast;
     int received_length;
     unsigned char received[1024];
@@ -72,8 +79,12 @@ static int receive_udp(jdns_session_t *s, void *app, int handle,
     memcpy(buf, f->received, (size_t)f->received_length);
     *size = f->received_length;
     f->received_length = 0;
-    jdns_address_set_ipv4(address, 0x7f000001);
-    *port = 5353;
+    if(f->ipv6) {
+        static const unsigned char loopback[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+        jdns_address_set_ipv6(address, loopback);
+    } else
+        jdns_address_set_ipv4(address, 0x7f000001);
+    *port = f->source_port ? f->source_port : 5353;
     return 1;
 }
 static int transmit_udp(jdns_session_t *s, void *app, int handle,
@@ -91,6 +102,16 @@ static int transmit_udp(jdns_session_t *s, void *app, int handle,
     memcpy(f->sent, packet, (size_t)size);
     f->sent_length = size;
     f->last_destination_port = port;
+    assert(!!address->isIpv6 == f->ipv6);
+    if(f->ipv6)
+        memcpy(f->last_destination6, address->addr.v6, 16);
+    else
+        f->last_destination = address->addr.v4;
+    if(!(packet[2] & 0x80)) {
+        f->sent_known += (packet[6] << 8) | packet[7];
+        if(packet[2] & 2)
+            ++f->truncated_queries;
+    }
     ++f->sends;
     return 1;
 }
@@ -111,8 +132,14 @@ static jdns_session_t *new_multicast(FakeNetwork *f)
     io.transport_read = receive_udp;
     io.transport_write = transmit_udp;
     address = jdns_address_new();
-    jdns_address_set_ipv4(address, 0);
-    group = jdns_address_multicast4_new();
+    if(f->ipv6) {
+        static const unsigned char any[16] = {0};
+        jdns_address_set_ipv6(address, any);
+        group = jdns_address_multicast6_new();
+    } else {
+        jdns_address_set_ipv4(address, 0);
+        group = jdns_address_multicast4_new();
+    }
     assert(jdns_init_multicast(s, &io, address, 5353, group));
     jdns_address_delete(group);
     jdns_address_delete(address);
@@ -282,7 +309,7 @@ static int make_ptr_response(unsigned char *packet, int ttl)
     at = append_dns_name(packet, at, "_demo._tcp.local.");
     put16(packet + at, JDNS_RTYPE_PTR); at += 2;
     put16(packet + at, 1); at += 2;
-    packet[at++] = 0; packet[at++] = 0;
+    put16(packet + at, (unsigned int)ttl >> 16); at += 2;
     put16(packet + at, (unsigned int)ttl); at += 2;
     rdata_at = at;
     at += 2;
@@ -331,6 +358,12 @@ static void received_ptr_and_goodbye(void)
     f.received_length = make_ptr_response(f.received, 0); // goodbye
     jdns_set_handle_readable(s, 7);
     pump(s, &f, 1);
+    assert(next_event(s) == NULL);
+    f.now += 999;
+    (void)jdns_step(s);
+    assert(next_event(s) == NULL);
+    ++f.now;
+    (void)jdns_step(s);
     e = next_event(s);
     assert(e && e->type == JDNS_EVENT_RESPONSE && e->id == q);
     /* RFC 6762 goodbye = record deletion; keep it distinct from RFC 8765
@@ -341,6 +374,366 @@ static void received_ptr_and_goodbye(void)
     jdns_cancel_query(s, q);
     jdns_session_delete(s);
     assert(f.unbinds == 1);
+}
+
+static const unsigned char service[] = "_demo._tcp.local.";
+
+static void cache_ptr(jdns_session_t *s, FakeNetwork *f, int ttl, int flush, char first)
+{
+    int type_at;
+    f->received_length = make_ptr_response(f->received, ttl);
+    type_at = append_dns_name(f->received, 12, (const char *)service);
+    if(flush)
+        put16(f->received + type_at + 2, 0x8001);
+    f->received[type_at + 11] = (unsigned char)first;
+    jdns_set_handle_readable(s, 7);
+    (void)jdns_step(s);
+}
+
+static int expect_ptr(jdns_session_t *s, int ttl, char first)
+{
+    jdns_event_t *e = next_event(s);
+    int id;
+    jdns_rr_t *rr;
+    assert(e && e->type == JDNS_EVENT_RESPONSE && e->status == JDNS_STATUS_SUCCESS);
+    assert(e->response && e->response->answerCount == 1);
+    rr = e->response->answerRecords[0];
+    assert(rr->type == JDNS_RTYPE_PTR && rr->ttl == ttl && rr->data.name[0] == first);
+    assert(!strcmp((const char *)rr->data.name + 1, "ample._demo._tcp.local."));
+    id = e->id;
+    jdns_event_delete(e);
+    return id;
+}
+
+static void overlapping_subscriptions(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int exact = jdns_query(s, service, JDNS_RTYPE_PTR);
+    int any = jdns_query(s, (const unsigned char *)"_DEMO._tcp.local.", JDNS_RTYPE_ANY);
+    int a, b, late;
+
+    cache_ptr(s, &f, 3, 0, 's');
+    a = expect_ptr(s, 3, 's');
+    b = expect_ptr(s, 3, 's');
+    assert((a == exact && b == any) || (b == exact && a == any));
+    assert(next_event(s) == NULL);
+    jdns_cancel_query(s, exact);
+    f.now = 1001;
+    late = jdns_query(s, service, JDNS_RTYPE_ANY);
+    assert(expect_ptr(s, 2, 's') == late);
+    f.now = 2999;
+    (void)jdns_step(s);
+    assert(next_event(s) == NULL);
+
+    // Joining after expiry but before the next step must replay neither a
+    // stale record nor a deletion of a record the new observer never saw.
+    f.now = 3000;
+    exact = jdns_query(s, service, JDNS_RTYPE_PTR);
+    a = expect_ptr(s, 0, 's');
+    b = expect_ptr(s, 0, 's');
+    assert((a == late && b == any) || (b == late && a == any));
+    assert(next_event(s) == NULL);
+    jdns_cancel_query(s, any);
+    jdns_cancel_query(s, late);
+    cache_ptr(s, &f, 1, 0, 's');
+    assert(expect_ptr(s, 1, 's') == exact);
+    f.now += 1000;
+    (void)jdns_step(s);
+    assert(expect_ptr(s, 0, 's') == exact);
+    assert(next_event(s) == NULL);
+    jdns_session_delete(s);
+}
+
+static void cache_flush_burst_and_rescue(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int q = jdns_query(s, service, JDNS_RTYPE_PTR);
+    cache_ptr(s, &f, 120, 1, 'a');
+    assert(expect_ptr(s, 120, 'a') == q);
+    f.now = 1000;
+    cache_ptr(s, &f, 120, 1, 'b');
+    assert(expect_ptr(s, 120, 'b') == q);
+    f.now = 2000;
+    cache_ptr(s, &f, 120, 1, 'c');
+    assert(expect_ptr(s, 120, 'c') == q);
+    // Only 'a' was more than one second old, and only at t = 2000.
+    f.now = 2999;
+    (void)jdns_step(s);
+    assert(next_event(s) == NULL);
+    ++f.now;
+    (void)jdns_step(s);
+    assert(expect_ptr(s, 0, 'a') == q);
+    assert(next_event(s) == NULL);
+
+    // A goodbye with the flush bit withdraws only its exact RDATA.
+    cache_ptr(s, &f, 0, 1, 'c');
+    f.now += 999;
+    cache_ptr(s, &f, 120, 1, 'c'); // rescue; 'b' is now old
+    f.now += 999;
+    (void)jdns_step(s);
+    assert(next_event(s) == NULL);
+    ++f.now;
+    (void)jdns_step(s);
+    assert(expect_ptr(s, 0, 'b') == q);
+    assert(next_event(s) == NULL);
+    f.now += 500;
+    cache_ptr(s, &f, 0, 0, 'c');
+    f.now += 900;
+    cache_ptr(s, &f, 0, 0, 'c'); // repeating cannot extend the grace period
+    f.now += 100;
+    (void)jdns_step(s);
+    assert(expect_ptr(s, 0, 'c') == q);
+    assert(next_event(s) == NULL);
+    jdns_session_delete(s);
+}
+
+static void multicast_clock_boundary(uint32_t start)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s;
+    int q, second;
+
+    f.now = (int)start;
+    s = new_multicast(&f);
+    q = jdns_query(s, service, JDNS_RTYPE_PTR);
+    cache_ptr(s, &f, 2, 1, 's');
+    assert(expect_ptr(s, 2, 's') == q);
+    f.now = (int)(start + 500u);
+    cache_ptr(s, &f, 2, 1, 's'); // duplicate
+    f.now = (int)(start + 900u);
+    cache_ptr(s, &f, 0, 1, 's');
+    f.now = (int)(start + 1000u);
+    cache_ptr(s, &f, 2, 1, 's'); // rescue across the boundary
+    assert(f.sends == 0 && next_event(s) == NULL);
+
+    f.now = (int)(start + 2001u);
+    second = jdns_query(s, service, JDNS_RTYPE_PTR);
+    assert(expect_ptr(s, 1, 's') == second);
+    jdns_cancel_query(s, second);
+    f.now = (int)(start + 2999u);
+    (void)jdns_step(s);
+    assert(next_event(s) == NULL);
+    f.now = (int)(start + 3000u);
+    (void)jdns_step(s);
+    assert(expect_ptr(s, 0, 's') == q);
+    assert(next_event(s) == NULL);
+    jdns_session_delete(s);
+}
+
+static void multicast_long_lifetime(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int i, second;
+    int q = jdns_query(s, service, JDNS_RTYPE_PTR);
+    // A legal DNS lifetime can span more than a full 32-bit tick cycle.
+    cache_ptr(s, &f, 5000000, 1, 's');
+    assert(expect_ptr(s, 5000000, 's') == q);
+    for(i = 1; i <= 4; ++i) {
+        f.now = (int)((uint32_t)i * 1000000000u);
+        (void)jdns_step(s);
+        assert(next_event(s) == NULL);
+    }
+    f.now = (int)(uint32_t)UINT64_C(4500000000);
+    second = jdns_query(s, service, JDNS_RTYPE_PTR);
+    assert(expect_ptr(s, 500000, 's') == second);
+    jdns_cancel_query(s, second);
+    f.now = (int)(uint32_t)UINT64_C(5000000000);
+    (void)jdns_step(s);
+    assert(expect_ptr(s, 0, 's') == q);
+    assert(next_event(s) == NULL);
+    jdns_session_delete(s);
+}
+
+static void refresh_and_expiry_deadlines(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int q = jdns_query(s, service, JDNS_RTYPE_PTR);
+    int i;
+    f.now = 13;
+    cache_ptr(s, &f, 100, 1, 's');
+    assert(expect_ptr(s, 100, 's') == q);
+    for(i = 0; i < 4; ++i) {
+        int earliest = 13 + 80000 + 5000 * i;
+        int wake = f.now + jdns_next_timer(s);
+        assert(wake >= earliest && wake <= earliest + 2002);
+        f.now = earliest - 1;
+        (void)jdns_step(s);
+        assert(f.sends == i);
+        f.now = earliest + 2000;
+        (void)jdns_step(s);
+        assert(f.sends == i + 1 && f.sent[5] == 1 && f.sent[7] == 0);
+        assert(next_event(s) == NULL);
+    }
+    f.now = 100012;
+    (void)jdns_step(s);
+    assert(next_event(s) == NULL);
+    ++f.now;
+    (void)jdns_step(s);
+    assert(expect_ptr(s, 0, 's') == q);
+    jdns_session_delete(s);
+}
+
+static void refresh_resets_absolute_expiry(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int q = jdns_query(s, service, JDNS_RTYPE_PTR);
+    cache_ptr(s, &f, 100, 1, 's');
+    assert(expect_ptr(s, 100, 's') == q);
+    f.now = 97500;
+    (void)jdns_step(s);
+    assert(f.sends == 1); // one refresh even after missing three deadlines
+    cache_ptr(s, &f, 100, 1, 's');
+    f.now = 100000;
+    (void)jdns_step(s);
+    assert(next_event(s) == NULL && f.sends == 1);
+    f.now = 179500;
+    (void)jdns_step(s);
+    assert(f.sends == 2);
+    jdns_cancel_query(s, q);
+    f.now = 194500;
+    (void)jdns_step(s);
+    assert(f.sends == 2); // no unsolicited maintenance
+    f.now = 197500;
+    (void)jdns_step(s);
+    q = jdns_query(s, service, JDNS_RTYPE_ANY);
+    assert(q >= 0 && next_event(s) == NULL);
+    jdns_session_delete(s);
+}
+
+static void discovery_retry_and_timer_selection(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int q = jdns_query(s, service, JDNS_RTYPE_PTR);
+    int i, interval = 1000;
+    assert(q >= 0);
+    (void)jdns_step(s);
+    assert(jdns_next_timer(s) >= 20 && jdns_next_timer(s) <= 122);
+    f.now = 19;
+    (void)jdns_step(s);
+    assert(f.sends == 0);
+    f.now = 120;
+    (void)jdns_step(s);
+    assert(f.sends == 1);
+    for(i = 0; i < 15; ++i) {
+        f.now += interval - 1;
+        (void)jdns_step(s);
+        assert(f.sends == i + 1);
+        ++f.now;
+        (void)jdns_step(s);
+        assert(f.sends == i + 2);
+        interval = interval < 1800000 ? interval * 2 : 3600000;
+    }
+    jdns_session_delete(s);
+
+    // A later publication retry must not mask an earlier query timer.
+    memset(&f, 0, sizeof(f));
+    s = new_multicast(&f);
+    {
+        jdns_rr_t *rr = new_ptr_record();
+        assert(jdns_publish(s, JDNS_PUBLISH_SHARED, rr) >= 0);
+        jdns_rr_delete(rr);
+    }
+    (void)jdns_step(s);
+    assert(jdns_query(s, (const unsigned char *)"demo.local.", JDNS_RTYPE_A) >= 0);
+    (void)jdns_step(s);
+    assert(jdns_next_timer(s) >= 20 && jdns_next_timer(s) <= 122);
+    jdns_session_delete(s);
+}
+
+static void known_answers_are_reencoded(void)
+{
+    FakeNetwork f = {0};
+    FakeNetwork peer = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_session_t *other = new_multicast(&peer);
+    int rr_at, rdlen_at, ptr_at, q, n;
+    unsigned char *p = f.received;
+
+    // Place a different name before the owner so the incoming compressed
+    // PTR target cannot be copied verbatim into our outgoing query.
+    p[2] = 0x84;
+    p[5] = p[7] = 1;
+    n = append_dns_name(p, 12, "extra.local.");
+    put16(p + n, JDNS_RTYPE_PTR);
+    put16(p + n + 2, 1);
+    rr_at = n + 4;
+    n = append_dns_name(p, rr_at, (const char *)service);
+    put16(p + n, JDNS_RTYPE_PTR);
+    put16(p + n + 2, 1);
+    put16(p + n + 6, 120);
+    rdlen_at = n + 8;
+    ptr_at = append_dns_name(p, rdlen_at + 2, "sample.") - 1;
+    put16(p + ptr_at, 0xc000 | rr_at);
+    put16(p + rdlen_at, (unsigned int)(ptr_at - rdlen_at));
+    f.received_length = ptr_at + 2;
+    jdns_set_handle_readable(s, 7);
+    (void)jdns_step(s);
+    q = jdns_query(s, service, JDNS_RTYPE_ANY);
+    assert(expect_ptr(s, 120, 's') == q);
+    assert(jdns_query(s, service, JDNS_RTYPE_PTR) >= 0);
+    f.now = 120;
+    (void)jdns_step(s);
+    assert(f.sends == 1 && f.sent[5] == 1 && f.sent[7] == 1);
+    // Decode the outbound Known-Answer through an independent session.
+    assert(f.sent_length <= (int)sizeof(peer.received));
+    memcpy(peer.received, f.sent, (size_t)f.sent_length);
+    peer.received[2] = 0x84;
+    peer.received_length = f.sent_length;
+    q = jdns_query(other, service, JDNS_RTYPE_PTR);
+    jdns_set_handle_readable(other, 7);
+    (void)jdns_step(other);
+    assert(expect_ptr(other, 119, 's') == q);
+    f.now = 60001;
+    (void)jdns_step(s);
+    assert(f.sends == 2 && f.sent[7] == 0); // under half the original TTL
+    jdns_session_delete(other);
+    jdns_session_delete(s);
+}
+
+static void known_answers_span_datagrams(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int i;
+    for(i = 0; i < 24; ++i)
+        cache_ptr(s, &f, 120, 0, (char)('a' + i));
+    assert(jdns_query(s, service, JDNS_RTYPE_PTR) >= 0);
+    f.now = 120;
+    (void)jdns_step(s);
+    assert(f.sends >= 2 && f.truncated_queries == f.sends - 1);
+    assert(f.sent[5] == 0 && f.sent_known == 24);
+    jdns_session_delete(s);
+}
+
+static void full_cache_recovers_after_expiry(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int i, q;
+    // MAX_CACHE distinct owners, with no active queries and no events.
+    for(i = 0; i < 16384; ++i) {
+        int digit, value = i;
+        f.received_length = make_ptr_response(f.received, 1);
+        for(digit = 0; digit < 5; ++digit) {
+            f.received[13 + digit] = (unsigned char)('0' + value % 10);
+            value /= 10;
+        }
+        jdns_set_handle_readable(s, 7);
+        (void)jdns_step(s);
+    }
+    q = jdns_query(s, service, JDNS_RTYPE_PTR);
+    cache_ptr(s, &f, 120, 0, 's');
+    assert(next_event(s) == NULL);
+    f.now = 1000;
+    cache_ptr(s, &f, 120, 0, 's');
+    assert(expect_ptr(s, 120, 's') == q);
+    jdns_session_delete(s);
 }
 
 static void temporary_output_backpressure(void)
@@ -420,11 +813,27 @@ static void cancelling_non_head_publication_unlinks_all_queues(void)
     jdns_rr_delete(second);
     jdns_session_delete(s);
 }
+
+#include "multicast_protocol.inc"
+
 int main(void)
 {
+    protocol_tests();
     reject_wrong_lifecycle();
     publication_lifecycle();
     received_ptr_and_goodbye();
+    overlapping_subscriptions();
+    cache_flush_burst_and_rescue();
+    multicast_clock_boundary(0);
+    multicast_clock_boundary(INT32_MAX - 999u);
+    multicast_clock_boundary(UINT32_MAX - 999u);
+    multicast_long_lifetime();
+    refresh_and_expiry_deadlines();
+    refresh_resets_absolute_expiry();
+    discovery_retry_and_timer_selection();
+    known_answers_are_reencoded();
+    known_answers_span_datagrams();
+    full_cache_recovers_after_expiry();
     query_reuse_cancel_and_probe();
     malformed_multicast_and_shutdown();
     temporary_output_backpressure();

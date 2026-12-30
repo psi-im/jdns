@@ -1178,7 +1178,8 @@ void jdns_rr_set_NS(jdns_rr_t *r, const unsigned char *name)
 
 int jdns_rr_verify(const jdns_rr_t *r)
 {
-    if(r->type == -1)
+    if(!r || !r->owner || r->type < 1 || r->type > 65535 ||
+       r->rdlength < 0 || r->rdlength > 65535 || (r->rdlength && !r->rdata))
         return 0;
 
     if(!jdns_packet_name_isvalid(r->owner, _ustrlen(r->owner)))
@@ -1186,13 +1187,25 @@ int jdns_rr_verify(const jdns_rr_t *r)
 
     switch(r->type)
     {
+        case JDNS_RTYPE_A:
+        case JDNS_RTYPE_AAAA:
+        {
+            if(!r->haveKnown)
+                return r->rdlength == (r->type == JDNS_RTYPE_A ? 4 : 16);
+            if(!r->data.address)
+                return 0;
+            if(r->type == JDNS_RTYPE_A)
+                return !r->data.address->isIpv6;
+            return r->data.address->isIpv6 && r->data.address->addr.v6;
+        }
         case JDNS_RTYPE_MX:
         case JDNS_RTYPE_SRV:
         {
-            // consider it valid if we don't have a known to check
+            // Even a raw record targeting the DNS root needs a final label.
             if(!r->haveKnown)
-                return 1;
-            if(!jdns_packet_name_isvalid(r->data.server->name, _ustrlen(r->data.server->name)))
+                return r->rdlength >= (r->type == JDNS_RTYPE_MX ? 3 : 7);
+            if(!r->data.server || !r->data.server->name ||
+               !jdns_packet_name_isvalid(r->data.server->name, _ustrlen(r->data.server->name)))
                 return 0;
             break;
         }
@@ -1201,8 +1214,8 @@ int jdns_rr_verify(const jdns_rr_t *r)
         case JDNS_RTYPE_NS:
         {
             if(!r->haveKnown)
-                return 1;
-            if(!jdns_packet_name_isvalid(r->data.name, _ustrlen(r->data.name)))
+                return r->rdlength >= 1;
+            if(!r->data.name || !jdns_packet_name_isvalid(r->data.name, _ustrlen(r->data.name)))
                 return 0;
             break;
         }
@@ -1211,9 +1224,11 @@ int jdns_rr_verify(const jdns_rr_t *r)
             int n;
             if(!r->haveKnown)
                 return 1;
+            if(!r->data.texts)
+                return 0;
             for(n = 0; n < r->data.texts->count; ++n)
             {
-                if(r->data.texts->item[n]->size > 255)
+                if(!r->data.texts->item[n] || r->data.texts->item[n]->size > 255)
                     return 0;
             }
             break;
@@ -1222,6 +1237,8 @@ int jdns_rr_verify(const jdns_rr_t *r)
         {
             if(!r->haveKnown)
                 return 1;
+            if(!r->data.hinfo.cpu || !r->data.hinfo.os)
+                return 0;
             if(r->data.hinfo.cpu->size > 255)
                 return 0;
             if(r->data.hinfo.os->size > 255)

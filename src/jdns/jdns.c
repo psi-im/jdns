@@ -652,7 +652,7 @@ query_t *query_new()
     q->cname_chain_count = 0;
     q->cname_parent = 0;
     q->cname_child = 0;
-    q->mul_known = 0;
+    q->mul_session = 0;
     return q;
 }
 
@@ -670,7 +670,6 @@ void query_delete(query_t *q)
     if(q->servers_failed)
         free(q->servers_failed);
     jdns_response_delete(q->nxdomain_aliases);
-    jdns_response_delete(q->mul_known);
     jdns_free(q);
 }
 
