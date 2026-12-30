@@ -43,6 +43,7 @@ typedef struct mdnsda_struct
     unsigned short int type;
     unsigned long int ttl;
     unsigned long int real_ttl;
+    uint64_t retired_at; // cache revision of a pending withdrawal, zero while active
     unsigned short int rdlen;
     unsigned char *rdata;
     unsigned long int ip; // A
@@ -92,6 +93,7 @@ void mdnsd_unicast_done(mdnsd d);
 //
 // expire stale records before adding a client to an existing subscription
 void mdnsd_expire(mdnsd d);
+uint64_t mdnsd_cache_revision(mdnsd d);
 //
 // register a new query
 //   answer(record, arg) is called whenever one is found/changes/expires (immediate or anytime after, mdnsda valid until ->ttl==0)

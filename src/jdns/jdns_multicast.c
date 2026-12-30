@@ -146,7 +146,14 @@ static int _multicast_query_ans(mdnsda a, void *arg)
     if(!rr)
         return 0;
     for(n = 0; n < q->req_ids_count; ++n)
+    {
+        // A listener joining during the grace period did not see the
+        // retired value. Only it needs a rescue, only earlier listeners
+        // need the final removal. Both events can share a clock tick.
+        if(a->retired_at && (q->mul_joined[n] >= a->retired_at) != (a->ttl != 0))
+            continue;
         deliver_multicast_answer(q->mul_session, q->req_ids[n], rr);
+    }
     jdns_rr_delete(rr);
     return 0;
 }
@@ -198,7 +205,12 @@ int _multicast_query(jdns_session_t *s, const unsigned char *name, int qtype)
     mdnsd_expire(s->mdns);
     q = _get_multicast_query(s, name, qtype);
     req_id = get_next_req_id(s);
-    query_add_req_id(q, req_id);
+    if(!query_add_req_id(q, req_id))
+    {
+        if(!q->req_ids_count)
+            list_remove(s->queries, q);
+        return -1;
+    }
 
     // start the mdnsd_query if necessary
     if(q->step == 0)
@@ -721,7 +733,8 @@ void _multicast_flush(jdns_session_t *s)
     {
         query_t *q = (query_t *)s->queries->item[n];
 
-        // issue the query
+        // All surviving subscribers predate the new daemon's empty cache.
+        memset(q->mul_joined, 0, q->req_ids_count * sizeof(*q->mul_joined));
         mdnsd_query(s->mdns, (char *)q->qname, q->qtype, _multicast_query_ans, q);
     }
 }

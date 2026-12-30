@@ -108,7 +108,7 @@ struct cached
     struct mdnsda_struct rr;
     uint64_t received, expires, refresh;
     unsigned int stage;
-    int unique, retiring;
+    int unique;
     struct cached *next, *known_next;
 };
 
@@ -130,6 +130,7 @@ struct mdnsd_struct
 {
     char shutdown;
     uint64_t next_expiry;
+    uint64_t cache_revision;
     struct cached *known; // pending Known-Answer list, borrowed from cache
     struct cached *continuation; // restore this cursor if the write blocks
     struct mytimeval now, sleep, pause, publish;
@@ -520,12 +521,18 @@ static void _c_schedule(mdnsd d, struct cached *c)
         c->refresh = UINT64_MAX;
 }
 
+uint64_t mdnsd_cache_revision(mdnsd d)
+{
+    return d->cache_revision;
+}
+
 // RFC 6762 sections 10.1 and 10.2. Neither repeated withdrawals nor a
 // cache-flush burst should extend an already shorter lifetime.
 static void _c_retire(mdnsd d, struct cached *c)
 {
     c->expires = earlier(c->expires, _tv_ms(d->now) + 1000);
-    c->retiring = 1;
+    if(!c->rr.retired_at)
+        c->rr.retired_at = ++d->cache_revision;
     c->refresh = UINT64_MAX;
     d->next_expiry = earlier(d->next_expiry, c->expires);
     _q_changed(d, c, 0);
@@ -537,11 +544,12 @@ static void _c_refresh(mdnsd d, struct cached *c, const jdns_rr_t *r, int notify
     c->received = _tv_ms(d->now);
     c->expires = c->received + (uint64_t)r->ttl * 1000;
     c->unique = (r->qclass & 0x8000) != 0;
-    c->retiring = 0;
     c->stage = 0;
     _c_schedule(d, c);
     d->next_expiry = earlier(d->next_expiry, c->expires);
-    _q_changed(d, c, notify);
+    // Keep the cutoff for the duration of a rescue notification.
+    _q_changed(d, c, notify || c->rr.retired_at);
+    c->rr.retired_at = 0;
 }
 
 static void _cache(mdnsd d, const jdns_rr_t *r)
@@ -1284,7 +1292,7 @@ static uint64_t _q_deadline(mdnsd d, struct query *q)
 static unsigned long _c_known_ttl(struct cached *c, uint64_t now)
 {
     unsigned long ttl;
-    if(c->retiring || c->expires <= now)
+    if(c->rr.retired_at || c->expires <= now)
         return 0;
     ttl = (unsigned long)((c->expires - now) / 1000);
     return ttl >= (c->rr.ttl + 1) / 2 ? ttl : 0;
@@ -1682,7 +1690,7 @@ mdnsda mdnsd_list(mdnsd d, char *host, int type, mdnsda last)
     now = _tv_ms(d->now);
     while((c = _c_next(d, c, host, type)))
     {
-        if(c->expires > now)
+        if(c->expires > now && !c->rr.retired_at)
         {
             // Round up so a live entry never looks like a goodbye.
             c->rr.real_ttl = (unsigned long)((c->expires - now + 999) / 1000);

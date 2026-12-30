@@ -90,6 +90,8 @@ typedef struct query
 
     // Borrowed by the mdnsd callback while this subscription is registered.
     jdns_session_t *mul_session;
+    // Cache revision at subscription, indexed like req_ids for mDNS only.
+    uint64_t *mul_joined;
 } query_t;
 
 typedef struct event
@@ -178,7 +180,7 @@ int get_next_req_id(jdns_session_t *s);
 void list_insert(list_t *l, void *item, int pos);
 void list_remove(list_t *l, void *item);
 query_t *query_new();
-void query_add_req_id(query_t *q, int req_id);
+int query_add_req_id(query_t *q, int req_id);
 int query_have_req_id(const query_t *q, int req_id);
 void query_remove_req_id(query_t *q, int req_id);
 published_item_t *published_item_new();

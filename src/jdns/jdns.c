@@ -659,6 +659,7 @@ query_t *query_new()
     q->cname_parent = 0;
     q->cname_child = 0;
     q->mul_session = 0;
+    q->mul_joined = NULL;
     return q;
 }
 
@@ -668,6 +669,7 @@ void query_delete(query_t *q)
         return;
     if(q->req_ids)
         free(q->req_ids);
+    free(q->mul_joined);
     if(q->qname)
         free(q->qname);
     free(q->servers_sent);
@@ -686,9 +688,17 @@ int query_have_req_id(const query_t *q, int req_id)
     return 0;
 }
 
-void query_add_req_id(query_t *q, int req_id)
+int query_add_req_id(query_t *q, int req_id)
 {
-    _intarray_add(&q->req_ids, &q->req_ids_count, req_id);
+    if(q->mul_session)
+    {
+        uint64_t *joined = (uint64_t *)realloc(q->mul_joined, (q->req_ids_count + 1) * sizeof(*joined));
+        if(!joined)
+            return 0;
+        q->mul_joined = joined;
+        joined[q->req_ids_count] = mdnsd_cache_revision(q->mul_session->mdns);
+    }
+    return _intarray_add(&q->req_ids, &q->req_ids_count, req_id);
 }
 
 void query_remove_req_id(query_t *q, int req_id)
@@ -697,7 +707,12 @@ void query_remove_req_id(query_t *q, int req_id)
 
     pos = _intarray_indexOf(q->req_ids, q->req_ids_count, req_id);
     if(pos != -1)
+    {
+        if(q->mul_joined && pos + 1 < q->req_ids_count)
+            memmove(q->mul_joined + pos, q->mul_joined + pos + 1,
+                    (q->req_ids_count - pos - 1) * sizeof(*q->mul_joined));
         _intarray_remove(&q->req_ids, &q->req_ids_count, pos);
+    }
 }
 
 int query_server_tried(const query_t *q, int ns_id)
@@ -1871,7 +1886,12 @@ int _unicast_query(jdns_session_t *s, const unsigned char *name, int qtype)
 
     q = _get_query(s, name, qtype, 0);
     req_id = get_next_req_id(s);
-    query_add_req_id(q, req_id);
+    if(!query_add_req_id(q, req_id))
+    {
+        if(!q->req_ids_count)
+            list_remove(s->queries, q);
+        return -1;
+    }
     return req_id;
 }
 

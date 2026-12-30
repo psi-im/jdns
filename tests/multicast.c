@@ -491,6 +491,89 @@ static void overlapping_subscriptions(void)
     jdns_session_delete(s);
 }
 
+static void receive_nick(jdns_session_t *s, FakeNetwork *f, const char *nick, unsigned ttl)
+{
+    int at;
+    size_t len = strlen(nick);
+    assert(len <= 255);
+    memset(f->received, 0, sizeof(f->received));
+    f->received[2] = 0x84;
+    f->received[7] = 1;
+    at = append_dns_name(f->received, 12, (const char *)service);
+    put16(f->received + at, JDNS_RTYPE_TXT);
+    put16(f->received + at + 2, 0x8001);
+    put16(f->received + at + 6, ttl);
+    put16(f->received + at + 8, (unsigned)len + 1);
+    f->received[at + 10] = (unsigned char)len;
+    memcpy(f->received + at + 11, nick, len);
+    f->received_length = at + 11 + (int)len;
+    jdns_set_handle_readable(s, 7);
+    jdns_step(s);
+}
+
+static void expect_nick(jdns_session_t *s, int id, const char *nick, int ttl)
+{
+    jdns_event_t *e = next_event(s);
+    const jdns_rr_t *rr;
+    assert(e && e->type == JDNS_EVENT_RESPONSE && e->id == id && e->status == JDNS_STATUS_SUCCESS);
+    assert(e->response && e->response->answerCount == 1);
+    rr = e->response->answerRecords[0];
+    assert(rr->type == JDNS_RTYPE_TXT && rr->ttl == ttl && rr->data.texts->count == 1);
+    assert(!strcmp((const char *)rr->data.texts->item[0]->data, nick));
+    jdns_event_delete(e);
+}
+
+static void reconnect_during_cache_flush(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int first, second, late;
+    // Iris subscribes to TXT after learning the service instance from PTR.
+    // A fast update and goodbye can leave the original TXT in the cache.
+    receive_nick(s, &f, "nick=Bob", 120);
+    f.now = 200;
+    receive_nick(s, &f, "nick=Robert", 120);
+    f.now = 300;
+    receive_nick(s, &f, "nick=Robert", 0);
+    f.now = 2200;
+    receive_nick(s, &f, "nick=Bob again", 120);
+    first = jdns_query(s, service, JDNS_RTYPE_TXT);
+    expect_nick(s, first, "nick=Bob again", 120);
+    assert(!next_event(s));
+
+    // An observer joining during withdrawal sees no stale TXT, even
+    // when it shares a query and a clock tick with an existing observer.
+    f.now += 1000;
+    jdns_step(s);
+    assert(!next_event(s)); // no removal for the hidden old value
+    receive_nick(s, &f, "nick=Bob again", 0);
+    second = jdns_query(s, service, JDNS_RTYPE_TXT);
+    receive_nick(s, &f, "nick=Bob again", 0);
+    assert(!next_event(s));
+    f.now += 100;
+    receive_nick(s, &f, "nick=Bob again", 120);
+    expect_nick(s, second, "nick=Bob again", 120);
+    assert(!next_event(s)); // the first subscriber saw no interruption
+
+    receive_nick(s, &f, "nick=Bob again", 0);
+    late = jdns_query(s, service, JDNS_RTYPE_ANY);
+    jdns_cancel_query(s, first);
+    f.now += 1000;
+    jdns_step(s);
+    expect_nick(s, second, "nick=Bob again", 0);
+    assert(!next_event(s));
+    jdns_cancel_query(s, late);
+    jdns_probe(s);
+    receive_nick(s, &f, "nick=Reset", 120);
+    expect_nick(s, second, "nick=Reset", 120);
+    receive_nick(s, &f, "nick=Reset", 0);
+    f.now += 1000;
+    jdns_step(s);
+    expect_nick(s, second, "nick=Reset", 0);
+    assert(!next_event(s));
+    jdns_session_delete(s);
+}
+
 static void cache_flush_burst_and_rescue(void)
 {
     FakeNetwork f = {0};
@@ -923,6 +1006,7 @@ int main(void)
     reject_nameservers_during_subscription();
     overlapping_subscriptions();
     cache_flush_burst_and_rescue();
+    reconnect_during_cache_flush();
     multicast_clock_boundary(0);
     multicast_clock_boundary(INT32_MAX - 999u);
     multicast_clock_boundary(UINT32_MAX - 999u);
