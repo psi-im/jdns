@@ -25,6 +25,7 @@ typedef struct {
     int last_destination_port;
     unsigned long last_destination;
     int source_port;
+    unsigned long source_ip;
     int ipv6;
     unsigned char last_destination6[16];
     int bind_multicast;
@@ -83,7 +84,7 @@ static int receive_udp(jdns_session_t *s, void *app, int handle,
         static const unsigned char loopback[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
         jdns_address_set_ipv6(address, loopback);
     } else
-        jdns_address_set_ipv4(address, 0x7f000001);
+        jdns_address_set_ipv4(address, f->source_ip ? f->source_ip : 0x7f000001);
     *port = f->source_port ? f->source_port : 5353;
     return 1;
 }
@@ -815,10 +816,14 @@ static void cancelling_non_head_publication_unlinks_all_queues(void)
 }
 
 #include "multicast_protocol.inc"
+#include "multicast_known.inc"
+#include "multicast_tiebreak.inc"
 
 int main(void)
 {
     protocol_tests();
+    multipacket_known_answers();
+    tiebreak_tests();
     reject_wrong_lifecycle();
     publication_lifecycle();
     received_ptr_and_goodbye();

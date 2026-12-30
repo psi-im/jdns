@@ -326,13 +326,13 @@ void _multicast_pubresult(int result, char *name, int type, void *arg)
     else
     {
         jdns_string_t *str = _make_printable_cstr(name);
-        _debug_line(s, "conflicting name detected %s for type %d", str->data, type);
+        _debug_line(s, "publication failed for %s type %d", str->data, type);
         jdns_string_delete(str);
 
         event = jdns_event_new();
         event->type = JDNS_EVENT_PUBLISH;
         event->id = pub->id;
-        event->status = JDNS_STATUS_CONFLICT;
+        event->status = result < 0 ? JDNS_STATUS_ERROR : JDNS_STATUS_CONFLICT;
         _append_event_and_hold_id(s, event);
 
         invalidate_pending(s, pub->qname, pub->qtype);
@@ -398,7 +398,7 @@ static int _publish_applyrr(jdns_session_t *s, mdnsdr r, const jdns_rr_t *rr)
     {
         case JDNS_RTYPE_A:
         {
-            unsigned long int ip_net = htonl(rr->data.address->addr.v4);
+            uint32_t ip_net = htonl((uint32_t)rr->data.address->addr.v4);
             mdnsd_set_raw(s->mdns, r, (char *)&ip_net, 4);
             break;
         }
@@ -693,6 +693,8 @@ int jdns_step_multicast(jdns_session_t *s)
             if(!jdns_packet_export(packet, JDNS_UDP_MUL_OUT_MAX))
             {
                 _debug_line(s, "outgoing packet export error, not sending");
+                if(!packet->opts.qr && packet->authorityRecords->count)
+                    mdnsd_probe_result(s->mdns, packet, 0);
                 jdns_address_delete(addr);
                 jdns_packet_delete(packet);
                 continue;
@@ -708,9 +710,15 @@ int jdns_step_multicast(jdns_session_t *s)
         if(!s->datagram.transport_write(s, s->cb.app, s->handle, s->mdns_destination,
                                         s->mdns_port, packet->raw_data, packet->raw_size))
         {
+            // Regenerate unsent proposals on wakeup. Their owner or
+            // contents can change while output is blocked.
+            if(!packet->opts.qr && packet->authorityRecords->count)
+                clear_pending(s);
             s->handle_writable = 0;
             break;
         }
+        if(!packet->opts.qr && packet->authorityRecords->count)
+            mdnsd_probe_result(s->mdns, packet, 1);
         clear_pending(s);
     }
 

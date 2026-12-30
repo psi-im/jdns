@@ -79,6 +79,8 @@ jdns_packet_resource_t *jdns_packet_resource_copy(const jdns_packet_resource_t *
 void jdns_packet_resource_delete(jdns_packet_resource_t *a);
 void jdns_packet_resource_add_bytes(jdns_packet_resource_t *a, const unsigned char *data, int size);
 void jdns_packet_resource_add_name(jdns_packet_resource_t *a, const jdns_string_t *name);
+// Uncompressed wire RDATA for mDNS tiebreaking. Pass NULL for an outgoing record.
+jdns_string_t *jdns_packet_resource_data(const jdns_packet_resource_t *r, const jdns_packet_t *packet);
 int jdns_packet_resource_read_name(const jdns_packet_resource_t *a, const jdns_packet_t *p, int *at, jdns_string_t **name);
 
 struct jdns_packet
