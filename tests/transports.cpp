@@ -1080,7 +1080,7 @@ private slots:
                 QCOMPARE(operations.at(1), QJDnsPush::Remove);
                 QCOMPARE(server.subscriptions, 1);
                 push.unsubscribe(id);
-                QTRY_VERIFY_WITH_TIMEOUT(server.disconnected, 6000);
+                QTRY_VERIFY_WITH_TIMEOUT(server.disconnected, 4000);
                 continue;
             }
             auto *transport = new QJDnsTlsTransport("127.0.0.1", server.serverPort(),

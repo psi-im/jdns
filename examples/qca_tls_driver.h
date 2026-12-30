@@ -67,6 +67,9 @@ public:
     {
         connect(&tls, &QCA::TLS::closed, &socket, &QTcpSocket::disconnectFromHost);
         connect(&socket, &QTcpSocket::disconnected, this, &QObject::deleteLater);
+        // A peer may wait for TCP FIN before replying to close_notify.
+        // Drain the write queue even if the provider is still waiting.
+        QTimer::singleShot(2000, &socket, &QTcpSocket::disconnectFromHost);
         QTimer::singleShot(5000, this, &QObject::deleteLater);
         tls.close();
     }
