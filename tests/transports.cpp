@@ -176,6 +176,7 @@ class TestTlsServer final : public QTcpServer
 public:
     QSslCertificate cert;
     QSslKey key;
+    QString error;
     QByteArray received;
 
     void incomingConnection(qintptr descriptor) override
@@ -195,6 +196,7 @@ public:
             put16(&frame, quint16(answer.size()));
             socket->write(frame + answer);
         });
+        connect(socket, &QSslSocket::disconnected, this, [this, socket]() { error = socket->errorString(); });
         socket->startServerEncryption();
     }
 };
@@ -874,16 +876,32 @@ private slots:
         // An explicit config also works with LibreSSL and avoids host defaults.
         QFile configFile(dir.filePath("openssl.cnf"));
         QVERIFY(configFile.open(QIODevice::WriteOnly));
-        configFile.write("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n"
-                         "[dn]\nCN=resolver.invalid\n[ext]\nsubjectAltName=DNS:resolver.invalid\n"
-                         "basicConstraints=critical,CA:TRUE\n");
+        configFile.write("[req]\nprompt=no\ndistinguished_name=dn\n[dn]\nCN=resolver.invalid\n"
+                         "[root]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+                         "[server]\nbasicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:resolver.invalid\n"
+                         "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n");
         configFile.close();
-        QProcess openssl;
-        openssl.start("openssl", {"req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                                  "-config", configFile.fileName(),
-                                  "-keyout", keyPath, "-out", certPath});
-        QVERIFY(openssl.waitForFinished());
-        QCOMPARE(openssl.exitCode(), 0);
+        const auto caPath = dir.filePath("ca.pem");
+        const auto caKey = dir.filePath("ca.key");
+        const auto csr = dir.filePath("server.csr");
+        auto run = [](const QStringList &args) {
+            QProcess openssl;
+            openssl.start("openssl", args);
+            if(openssl.waitForFinished() && openssl.exitStatus() == QProcess::NormalExit && !openssl.exitCode())
+                return true;
+            qWarning() << openssl.readAllStandardError();
+            return false;
+        };
+        QVERIFY(run({"req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-sha256",
+                     "-config", configFile.fileName(), "-subj", "/CN=JDNS Test Root", "-extensions", "root",
+                     "-keyout", caKey, "-out", caPath}));
+        QVERIFY(run({"req", "-new", "-newkey", "rsa:2048", "-nodes", "-config", configFile.fileName(),
+                     "-keyout", keyPath, "-out", csr}));
+        QVERIFY(run({"x509", "-req", "-in", csr, "-CA", caPath, "-CAkey", caKey, "-set_serial", "2",
+                     "-sha256", "-days", "1", "-extfile", configFile.fileName(), "-extensions", "server",
+                     "-out", certPath}));
+        const auto roots = QSslCertificate::fromPath(caPath);
+        QVERIFY(!roots.isEmpty());
         const auto certs = QSslCertificate::fromPath(certPath);
         QVERIFY(!certs.isEmpty());
         QFile keyFile(keyPath);
@@ -898,7 +916,7 @@ private slots:
         for(int i = 0; i < 3; ++i) {
             auto config = restore.original;
             if(i > 0)
-                config.setCaCertificates(certs);
+                config.setCaCertificates(roots);
             QSslConfiguration::setDefaultConfiguration(config);
             TestTlsServer server;
             server.cert = certs.first();
@@ -906,6 +924,9 @@ private slots:
             QVERIFY(server.listen(QHostAddress::LocalHost));
             auto *transport = new QJDnsTlsTransport("127.0.0.1", server.serverPort(),
                 QNetworkProxy(QNetworkProxy::NoProxy), i == 1 ? "wrong.invalid" : "resolver.invalid");
+            QString diagnostic;
+            connect(transport, &QJDnsQueryTransport::failed, this,
+                    [&](int, const QString &error) { diagnostic = error; });
             transport->setTimeout(5000);
             std::unique_ptr<QJDns> dns(QJDns::create(transport));
             QVERIFY(dns);
@@ -916,7 +937,8 @@ private slots:
             connect(dns.get(), &QJDns::error, this, [&](int, QJDns::Error) { failure = true; });
             QVERIFY(dns->queryStart("_xmpp-client._tcp.example.com.", QJDns::Srv) > 0);
             QTRY_VERIFY_WITH_TIMEOUT(success || failure, 6000);
-            QCOMPARE(success, i == 2);
+            QVERIFY2(success == (i == 2), qPrintable(QString("Case %1, client %2, server %3")
+                                                     .arg(i).arg(diagnostic, server.error)));
             QCOMPARE(failure, i != 2);
             QCOMPARE(server.received.isEmpty(), i != 2);
         }
