@@ -296,6 +296,36 @@ static void excessive_conflicts(void)
     jdns_session_delete(s);
 }
 
+static void large_unique_announcement(void)
+{
+    static const unsigned char txt[1300] = {0};
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int seen_a = 0, seen_txt = 0, i;
+    propose(s, probe_owner, JDNS_RTYPE_A, probe_low, 4);
+    propose(s, probe_owner, JDNS_RTYPE_TXT, txt, sizeof(txt));
+    pump(s, &f, 3);
+    expect_probe(&f, 2, 0); // the probe still presents the complete group
+    f.now += 250;
+    f.block_write_at = 5;
+    for(i = 0; i < 2; ++i) {
+        int at;
+        jdns_set_handle_writable(s, 7);
+        jdns_step(s);
+        assert(f.sends == 4 + i);
+        check_answer(&f, 0xe00000fb, 5353, 1);
+        at = skip_wire_name(&f, 12);
+        assert(wire16(f.sent + at + 2) == 0x8001);
+        if(wire16(f.sent + at) == JDNS_RTYPE_TXT) {
+            assert(wire16(f.sent + at + 8) == sizeof(txt));
+            ++seen_txt;
+        } else if(wire16(f.sent + at) == JDNS_RTYPE_A)
+            ++seen_a;
+    }
+    assert(seen_a == 1 && seen_txt == 1);
+    jdns_session_delete(s);
+}
+
 static void oversized_proposal(void)
 {
     static const unsigned char data[9000] = {0};
@@ -355,6 +385,7 @@ static void tiebreak_tests(void)
 {
     peer_probes(0);
     peer_probes(1);
+    large_unique_announcement();
     oversized_proposal();
     single_proposal(0);
     single_proposal(1);

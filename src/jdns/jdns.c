@@ -1263,7 +1263,7 @@ int jdns_init_multicast(jdns_session_t *s, const jdns_datagram_callbacks_t *call
     s->port = port;
     s->maddr = jdns_address_copy(maddr);
 
-    // class 1.  note: frame size is ignored by the jdns version of mdnsd
+    // Class IN, with a conservative target size for normal mDNS datagrams.
     s->mdns = mdnsd_new(0x0001, 1000, s->port, _callback_time_now, _callback_rand_int, s);
     s->initialized = 1;
     return 1;

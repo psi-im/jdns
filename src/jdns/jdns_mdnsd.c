@@ -78,7 +78,7 @@ struct unicast
     unsigned short int port;
     jdns_list_t *questions; // legacy replies only
     mdnsdr *records;
-    size_t count;
+    size_t count, start, end; // unicast mDNS responses may span packets
     struct unicast *next;
 };
 
@@ -678,15 +678,47 @@ void _a_copy(jdns_list_t *dest, unsigned char *name, unsigned short type, unsign
     jdns_packet_resource_delete(r);
 }
 
-static int multicast_answers(mdnsd d, jdns_packet_t *m, mdnsdr list, int announcing)
+// Use uncompressed lengths to budget a burst without serializing each
+// growing prefix. Presentation escapes can only make this estimate larger.
+static int answer_size(mdnsda a)
+{
+    int size = (int)strlen((const char *)a->name) + 1 + 10;
+    if(a->rdname)
+    {
+        size += (int)strlen((const char *)a->rdname) + 1;
+        if(a->type == QTYPE_SRV) size += 6;
+        if(a->type == QTYPE_MX) size += 2;
+    }
+    else
+        size += a->ip ? 4 : a->rdlen;
+    return size;
+}
+
+// RFC 6762 sections 8.3, 10.2 and 17. Keep large single records intact and
+// send them alone. Otherwise emit a consecutive burst, with no TC bit.
+static int answer_fits(const jdns_packet_t *m, mdnsda a, int *budget)
+{
+    int size = answer_size(a);
+    if(size > *budget && m->answerRecords->count)
+    {
+        *budget = 0;
+        return 0;
+    }
+    *budget -= size;
+    return 1;
+}
+
+static int multicast_answers(mdnsd d, jdns_packet_t *m, mdnsdr list, int announcing, int *budget)
 {
     mdnsdr r;
     int count = 0;
-    for(r = list; r; r = r->list)
+    for(r = list; r && *budget > 0; r = r->list)
     {
         unsigned short class;
         if(announcing && r->announce_due > _tv_ms(d->now))
             continue;
+        if(!answer_fits(m, &r->rr, budget))
+            break;
         class = r->unique ? d->class | 0x8000 : d->class;
         _a_copy(m->answerRecords, r->rr.name, r->rr.type, class, r->rr.ttl, &r->rr);
         ++count;
@@ -694,11 +726,11 @@ static int multicast_answers(mdnsd d, jdns_packet_t *m, mdnsdr list, int announc
     return count;
 }
 
-static void finish_multicast(mdnsd d, mdnsdr *link, int announcing, uint64_t sent)
+static void finish_multicast(mdnsd d, mdnsdr *link, int announcing, uint64_t sent, int *remaining)
 {
-    // d->now is the packet construction time. Only advance records that
-    // were due then, even if the callback crossed another record's deadline.
-    while(*link)
+    // Consume only the prefix that fit, in the same order as multicast_answers.
+    // d->now is the construction time, even if the write crossed a deadline.
+    while(*link && *remaining)
     {
         mdnsdr r = *link;
         if(announcing && r->announce_due > _tv_ms(d->now))
@@ -706,6 +738,7 @@ static void finish_multicast(mdnsd d, mdnsdr *link, int announcing, uint64_t sen
             link = &r->list;
             continue;
         }
+        --*remaining;
         if(announcing && r->announcements < 2)
         {
             // RFC 6762 sections 6 and 8.3: send two announcements a second
@@ -1052,7 +1085,7 @@ static void _send_answers(mdnsd d, const jdns_packet_t *m, const jdns_address_t 
             u->port = port;
             u->questions = legacy ? jdns_list_copy(m->questions) : NULL;
             u->records = (mdnsdr *)jdns_alloc(count * sizeof(mdnsdr));
-            u->count = 0;
+            u->count = u->start = u->end = 0;
             u->next = d->uanswers;
             d->uanswers = u;
             ++d->unicast_count;
@@ -1313,18 +1346,13 @@ static void _q_known(mdnsd d, jdns_packet_t *m, int budget)
         struct cached *c = d->known;
         struct mdnsda_struct rr = c->rr;
         unsigned long ttl = _c_known_ttl(c, _tv_ms(d->now));
-        int size = (int)strlen((char *)rr.name) + 1 + 10;
+        int size = answer_size(&rr);
         if(rr.rdname)
         {
             // Compression offsets in the received RDATA belong to a different
             // packet. Re-encode embedded names using the outgoing dictionary.
             rr.rdata = 0;
-            size += (int)strlen((char *)rr.rdname) + 1;
-            if(rr.type == QTYPE_SRV) size += 6;
-            if(rr.type == QTYPE_MX) size += 2;
         }
-        else
-            size += rr.rdlen;
 
         if(ttl && size <= d->frame - 12)
         {
@@ -1510,16 +1538,22 @@ void mdnsd_out_result(mdnsd d, const jdns_packet_t *packet, int unicast, int res
     else if(result == MDNSD_WRITE_BLOCKED)
         return;
     else if(unicast)
-        mdnsd_unicast_done(d);
+    {
+        struct unicast *u = d->uanswers;
+        u->start = u->end;
+        if(u->start == u->count)
+            mdnsd_unicast_done(d);
+    }
     else if(!packet->opts.qr)
         mdnsd_probe_result(d, packet, result == MDNSD_WRITE_SENT);
     else
     {
+        int remaining = packet->answerRecords->count;
         uint64_t sent = d->cb_time_now(d, d->cb_arg);
-        finish_multicast(d, &d->a_now, 0, sent);
-        finish_multicast(d, &d->a_publish, 1, sent);
+        finish_multicast(d, &d->a_now, 0, sent, &remaining);
+        finish_multicast(d, &d->a_publish, 1, sent, &remaining);
         if(_tv_ms(d->pause) <= _tv_ms(d->now))
-            finish_multicast(d, &d->a_pause, 0, sent);
+            finish_multicast(d, &d->a_pause, 0, sent, &remaining);
     }
 }
 
@@ -1527,6 +1561,7 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
 {
     mdnsdr r;
     int ret = 0;
+    int budget = d->frame - 12;
     jdns_packet_t *m;
 
     mdnsd_expire(d);
@@ -1544,13 +1579,15 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
     {
         struct unicast *u = d->uanswers;
         size_t i;
-        for(i = 0; i < u->count; ++i)
+        for(i = u->start; i < u->count; ++i)
         {
             unsigned short class = d->class;
             unsigned long ttl;
             r = u->records[i];
             if(!r || !r->rr.ttl || (r->unique && r->unique < 5))
                 continue; // withdrawn or contested since the request
+            if(!u->questions && !answer_fits(m, &r->rr, &budget))
+                break;
             ttl = r->rr.ttl;
             if(u->questions)
             {
@@ -1566,6 +1603,7 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
         {
             // Keep the publication references queued until the write
             // succeeds. A blocked response can lose a single member.
+            u->end = i;
             *port = u->port;
             *addr = jdns_address_copy(u->to);
             if(u->questions)
@@ -1579,10 +1617,10 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
         mdnsd_unicast_done(d);
     }
 
-    ret += multicast_answers(d, m, d->a_now, 0);
-    ret += multicast_answers(d, m, d->a_publish, 1);
+    ret += multicast_answers(d, m, d->a_now, 0, &budget);
+    ret += multicast_answers(d, m, d->a_publish, 1, &budget);
     if(_tv_ms(d->pause) <= _tv_ms(d->now))
-        ret += multicast_answers(d, m, d->a_pause, 0);
+        ret += multicast_answers(d, m, d->a_pause, 0, &budget);
     if(ret || d->shutdown)
         goto end;
 
@@ -1597,7 +1635,7 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
             goto end;
         }
         // Closing the final probe window can make an announcement due now.
-        ret = multicast_answers(d, m, d->a_publish, 1);
+        ret = multicast_answers(d, m, d->a_publish, 1, &budget);
         if(ret)
         {
             m->opts.qr = m->opts.aa = 1;

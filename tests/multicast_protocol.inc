@@ -498,6 +498,80 @@ static void defense_during_announcement(void)
     jdns_session_delete(s);
 }
 
+enum { MANY_PTRS = 160 };
+
+static void check_ptr_burst(jdns_session_t *s, FakeNetwork *f, unsigned long dest, int ttl)
+{
+    int seen[MANY_PTRS] = {0};
+    int before = f->sends, total = 0;
+    while(total < MANY_PTRS) {
+        int n, at = 12, prior = f->sends;
+        // Alternate successful and blocked writes so every wire packet can
+        // be inspected and every continuation must survive backpressure.
+        f->block_write_at = prior + 2;
+        jdns_set_handle_writable(s, 7);
+        jdns_step(s);
+        assert(f->sends == prior + 1 && f->sent_length <= 1000);
+        n = wire16(f->sent + 6);
+        assert(n > 0 && n <= MANY_PTRS - total);
+        check_answer(f, dest, 5353, n);
+        total += n;
+        while(n--) {
+            int index, size;
+            const unsigned char *label;
+            at = skip_wire_name(f, at);
+            assert(at + 10 <= f->sent_length && wire16(f->sent + at) == JDNS_RTYPE_PTR);
+            assert(wire16(f->sent + at + 2) == 1 && !wire16(f->sent + at + 4));
+            assert(wire16(f->sent + at + 6) == (unsigned)ttl);
+            size = wire16(f->sent + at + 8);
+            at += 10;
+            assert(size >= 4 && at + size <= f->sent_length);
+            label = f->sent + at;
+            assert(label[0] > 3 && label[0] < 64);
+            index = 100 * (label[1] - '0') + 10 * (label[2] - '0') + label[3] - '0';
+            assert(index >= 0 && index < MANY_PTRS && !seen[index]);
+            seen[index] = 1;
+            at += size;
+        }
+        assert(at == f->sent_length);
+    }
+    assert(f->sends > before + 1 && f->block_write_at != 0);
+    f->block_write_at = 0;
+}
+
+static void large_publication_burst(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_rr_t *rr = new_ptr_record();
+    int i, ids[MANY_PTRS];
+    for(i = 0; i < MANY_PTRS; ++i) {
+        char target[96];
+        snprintf(target, sizeof(target), "%03d-Printer-0123456789abcdef0123456789abcdef01234567._demo._tcp.local.", i);
+        jdns_rr_set_PTR(rr, (const unsigned char *)target);
+        ids[i] = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+        consume_event(s, JDNS_EVENT_PUBLISH, ids[i], JDNS_STATUS_SUCCESS);
+    }
+    jdns_rr_delete(rr);
+    check_ptr_burst(s, &f, 0xe00000fb, 120);
+    f.now = 1000;
+    check_ptr_burst(s, &f, 0xe00000fb, 120);
+    make_question(&f, JDNS_RTYPE_PTR, 0x8001);
+    jdns_set_handle_readable(s, 7);
+    jdns_step(s);
+    check_ptr_burst(s, &f, 0x7f000001, 120);
+    f.now = 2200;
+    make_question(&f, JDNS_RTYPE_PTR, 1);
+    jdns_set_handle_readable(s, 7);
+    jdns_step(s);
+    f.now += 120;
+    check_ptr_burst(s, &f, 0xe00000fb, 120);
+    for(i = 0; i < MANY_PTRS; ++i)
+        jdns_cancel_publish(s, ids[i]);
+    check_ptr_burst(s, &f, 0xe00000fb, 0);
+    jdns_session_delete(s);
+}
+
 static void blocked_reply(int cancel)
 {
     FakeNetwork f = {0};
@@ -587,6 +661,7 @@ static void protocol_tests(void)
     independent_announcements();
     blocked_announcement();
     defense_during_announcement();
+    large_publication_burst();
     blocked_reply(0);
     blocked_reply(1);
     blocked_partial_reply(0);
