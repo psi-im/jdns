@@ -2,9 +2,14 @@ name: JDNS native async API
 on:
   pull_request:
   workflow_dispatch:
+  push:
+    branches: [master]
+  schedule:
+    - cron: "27 4 * * 1"
 
 jobs:
   core:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

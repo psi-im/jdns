@@ -9,6 +9,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  iris:
+    name: Iris DNS and link-local integration
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: jdns
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: psi-im/iris
+          ref: ec5c5c31df619567fc085d0a07c811c344735c0b
+          path: iris
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build ccache qtbase5-dev libqca-qt5-2-dev libb2-dev zlib1g-dev
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: jdns-iris-qt5
+      - name: Build Iris against this checkout
+        run: |
+          cmake -S iris -B build-iris -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DIRIS_BUILD_TESTS=ON -DIRIS_ENABLE_OMEMO=OFF -DIRIS_ENABLE_JINGLE_SCTP=OFF \
+            -DIRIS_BUNDLED_QCA=OFF -DIRIS_SYSTEM_QCA=2 \
+            -DIRIS_ENABLE_JDNS=ON -DIRIS_SYSTEM_JDNS=OFF \
+            -DFETCHCONTENT_SOURCE_DIR_IRIS_JDNS="$GITHUB_WORKSPACE/jdns"
+          cmake --build build-iris --parallel 4 --target net_remotedns_test linklocal_stream_test linklocal_service_test
+      - name: Test remote DNS, SRV and XEP-0174 discovery and messaging
+        run: ctest --test-dir build-iris --no-tests=error --output-on-failure -R '^(net_remotedns|linklocal_stream|linklocal_service)$'
+
   qt:
     runs-on: ubuntu-24.04
     strategy:

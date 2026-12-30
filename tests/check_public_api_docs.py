@@ -17,7 +17,7 @@ PUBLIC = {
     ],
     "include/jdns/jdns.h": [
         "jdns_session_new", "jdns_session_delete", "jdns_init_unicast",
-        "jdns_init_multicast", "jdns_init_async_unicast",
+        "jdns_init_multicast", "jdns_init_async_unicast", "jdns_set_tcp_fallback",
         "jdns_async_complete", "jdns_async_fail", "jdns_set_nameservers",
     ],
     "include/jdns/qjdns.h": [
@@ -33,6 +33,9 @@ PUBLIC = {
         "startRequest", "cancelRequest", "completeRequest", "failRequest",
         "queryRequested", "requestCancelled",
     ],
+    "include/jdns/qjdns_tlstransport.h": [
+        "QJDnsTlsTransport", "start", "writePlain", "abort", "authenticated", "plaintext", "failed",
+    ],
     "include/jdns/qjdns_tcptransport.h": [
         "QJDnsTcpTransport", "~QJDnsTcpTransport", "setTimeout",
         "startRequest", "cancelRequest",
@@ -45,7 +48,7 @@ PUBLIC = {
 C_CALLBACKS = {
     "time_now", "rand_int", "debug_line",
     "transport_bind", "transport_unbind", "transport_read", "transport_write",
-    "send", "cancel",
+    "send", "cancel", "tcp_send", "tcp_cancel",
 }
 
 def erased(text):
@@ -72,7 +75,7 @@ for relative, names in PUBLIC.items():
         if relative.endswith("/jdns.h") and name in C_CALLBACKS:
             continue
         symbol = re.escape(name)
-        match = re.search(r"(?<![\w])" + symbol + r"\s*\(([^;{}()]*)\)", source)
+        match = re.search(r"(?<![\w])" + symbol + r"\s*\(([^;()]*)\)", source)
         if not match:
             errors.append(f"{relative}: declaration for {name} not found")
             continue
