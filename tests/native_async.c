@@ -253,6 +253,63 @@ static void cname_chain(void)
     jdns_cancel_query(s, id);
     jdns_session_delete(s);
 }
+
+static void complete_second_alias(jdns_session_t *s, const Fixture *request)
+{
+    unsigned char reply[4096];
+    int len = make_reply(request, reply, sizeof(reply), 0, 1);
+    memcpy(reply + request->sent_length + 13, "final", 5);
+    assert(jdns_async_complete(s, request->sent_id, reply, len));
+}
+
+static void direct_query_during_cname(int cancel_parent)
+{
+    Fixture f = {0}, child;
+    jdns_session_t *s = new_session(&f);
+    unsigned char reply[4096];
+    int parent = jdns_query(s, (const unsigned char *)"src.example.org.", JDNS_RTYPE_A);
+    int direct, len;
+    pump(s);
+    len = make_reply(&f, reply, sizeof(reply), 0, 1);
+    assert(jdns_async_complete(s, f.sent_id, reply, len));
+    pump(s);
+    assert(f.sends == 2);
+    child = f;
+
+    // A direct request for the target has its own lifetime. The internal
+    // follow-up can be cancelled or replaced by another link in the chain.
+    direct = jdns_query(s, (const unsigned char *)"alias.example.org.", JDNS_RTYPE_A);
+    pump(s);
+    assert(f.sends == 3 && f.sent_id != child.sent_id);
+    if(cancel_parent)
+    {
+        jdns_cancel_query(s, parent);
+        assert(f.cancels == 1 && f.cancelled_id == child.sent_id);
+        assert(!jdns_async_fail(s, child.sent_id, JDNS_STATUS_TIMEOUT));
+        len = make_reply(&f, reply, sizeof(reply), 0, 0);
+        assert(jdns_async_complete(s, f.sent_id, reply, len));
+    }
+    else
+    {
+        // Both requests receive alias -> final. Complete the internal
+        // chain first, then resolve the direct request via the cached A.
+        Fixture pending = f;
+        complete_second_alias(s, &child);
+        pump(s);
+        assert(f.sends == 4 && !jdns_next_event(s));
+        len = make_reply(&f, reply, sizeof(reply), 0, 0);
+        assert(jdns_async_complete(s, f.sent_id, reply, len));
+        assert(take_event(s, parent, JDNS_STATUS_SUCCESS));
+        complete_second_alias(s, &pending);
+        pump(s);
+        assert(f.sends == 4);
+    }
+    assert(take_event(s, direct, JDNS_STATUS_SUCCESS));
+    assert(!jdns_next_event(s));
+    jdns_session_delete(s);
+    assert(f.cancels == cancel_parent);
+}
+
 static void shutdown_cancels(void)
 {
     Fixture f = {0};
@@ -779,6 +836,8 @@ int main(void)
     invalid_answer(10);
     nxdomain();
     cname_chain();
+    direct_query_during_cname(0);
+    direct_query_during_cname(1);
     shutdown_cancels();
     puts("native async-unicast core tests passed");
     return 0;

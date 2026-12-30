@@ -1796,7 +1796,9 @@ query_t *_find_first_active_query(jdns_session_t *s, const unsigned char *qname,
     {
         query_t *q;
         q = (query_t *)s->queries->item[n];
-        if(jdns_domain_cmp(q->qname, qname) && q->qtype == qtype && q->step != -1)
+        // A CNAME child belongs to its parent and can be replaced or
+        // cancelled with it. Only share client requests with other clients.
+        if(!q->cname_parent && q->step != -1 && q->qtype == qtype && jdns_domain_cmp(q->qname, qname))
             return q;
     }
 
