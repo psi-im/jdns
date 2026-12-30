@@ -44,6 +44,7 @@
 //
 // IMPORTANT: all names must be valid. that is, ending in a dot character
 
+jdns_string_t *jdns_packet_query_name(const unsigned char *name);
 int jdns_packet_name_isvalid(const unsigned char *name, size_t size); // 0 if not valid
 
 typedef struct jdns_packet_question

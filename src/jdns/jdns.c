@@ -116,34 +116,6 @@ jdns_string_t *_make_printable_cstr(const char *str){
     return _make_printable((const unsigned char *)str, (int)len);
 }
 
-unsigned char *_fix_input(const unsigned char *in){
-    unsigned char *out;
-    size_t len;
-
-    // truncate
-    len = _ustrlen(in);
-    if(len > 254)
-        len = 254;
-
-    // add a dot to the end if needed
-    if((len == 0 || in[len - 1] != '.') && len < 254)
-    {
-        out = (unsigned char *)malloc(len + 2); // a dot and a zero
-        memcpy(out, in, len);
-        out[len] = '.';
-        out[len+1] = 0;
-        ++len;
-    }
-    else
-    {
-        out = (unsigned char *)malloc(len + 1); // a zero
-        memcpy(out, in, len);
-        out[len] = 0;
-    }
-
-    return out;
-}
-
 const char *_qtype2str(int qtype){
     const char *str;
     switch(qtype)
@@ -167,7 +139,7 @@ static int _cmp_rdata(const jdns_rr_t *a, const jdns_rr_t *b)
 {
     if(a->rdlength != b->rdlength)
         return 0;
-    if(memcmp(a->rdata, b->rdata, a->rdlength) != 0)
+    if(a->rdlength && memcmp(a->rdata, b->rdata, a->rdlength) != 0)
         return 0;
     return 1;
 }
@@ -188,8 +160,8 @@ int _cmp_rr(const jdns_rr_t *a, const jdns_rr_t *b){
                 return 0;
             break;
         case JDNS_RTYPE_MX:
-            // unsupported
-            return 0;
+            return a->data.server->priority == b->data.server->priority
+                && jdns_domain_cmp(a->data.server->name, b->data.server->name);
         case JDNS_RTYPE_SRV:
             if(a->data.server->port != b->data.server->port
                 || a->data.server->priority != b->data.server->priority
@@ -215,8 +187,7 @@ int _cmp_rr(const jdns_rr_t *a, const jdns_rr_t *b){
                 return 0;
             break;
         case JDNS_RTYPE_NS:
-            // unsupported
-            return 0;
+            return jdns_domain_cmp(a->data.name, b->data.name);
         default:
             if(!_cmp_rdata(a, b))
                 return 0;
@@ -225,40 +196,11 @@ int _cmp_rr(const jdns_rr_t *a, const jdns_rr_t *b){
     return 1;
 }
 
-jdns_response_t *_packet2response(const jdns_packet_t *packet, const unsigned char *qname, int qtype, int classmask){
+/* Deliver supplementary sections with this transaction only. Cache
+ * admission is restricted to validated answers and SOA-derived denials. */
+static void append_supplementary(const jdns_packet_t *packet, jdns_response_t *r, int classmask)
+{
     int n;
-    jdns_response_t *r;
-
-    r = jdns_response_new();
-    for(n = 0; n < packet->answerRecords->count; ++n)
-    {
-        jdns_packet_resource_t *res = (jdns_packet_resource_t *)packet->answerRecords->item[n];
-        jdns_rr_t *rr;
-        int put_in_answer;
-        if((res->qclass & classmask) != 0x0001)
-            continue;
-        rr = jdns_rr_from_resource(res, packet);
-        if(!rr)
-            continue;
-        // if qname is set, restrict answers to those that match
-        //  the question
-        put_in_answer = 1;
-        if(qname)
-        {
-            // name must match. type must either match or be CNAME,
-            //   unless the query was for any type
-            if((qtype != JDNS_RTYPE_ANY && res->qtype != qtype && res->qtype != JDNS_RTYPE_CNAME) || !jdns_domain_cmp(res->qname->data, qname))
-            {
-                // put unusable records in additional section
-                put_in_answer = 0;
-            }
-        }
-        if(put_in_answer)
-            jdns_response_append_answer(r, rr);
-        else
-            jdns_response_append_additional(r, rr);
-        jdns_rr_delete(rr);
-    }
     for(n = 0; n < packet->authorityRecords->count; ++n)
     {
         jdns_packet_resource_t *res = (jdns_packet_resource_t *)packet->authorityRecords->item[n];
@@ -283,6 +225,26 @@ jdns_response_t *_packet2response(const jdns_packet_t *packet, const unsigned ch
         jdns_response_append_additional(r, rr);
         jdns_rr_delete(rr);
     }
+}
+
+jdns_response_t *mdns_packet_response(const jdns_packet_t *packet)
+{
+    int n;
+    jdns_response_t *r = jdns_response_new();
+    for(n = 0; n < packet->answerRecords->count; ++n)
+    {
+        const jdns_packet_resource_t *res = (const jdns_packet_resource_t *)packet->answerRecords->item[n];
+        jdns_rr_t *rr;
+        if((res->qclass & 0x7fff) != 1)
+            continue;
+        rr = jdns_rr_from_resource(res, packet);
+        if(rr)
+        {
+            jdns_response_append_answer(r, rr);
+            jdns_rr_delete(rr);
+        }
+    }
+    append_supplementary(packet, r, 0x7fff);
     return r;
 }
 
@@ -597,6 +559,7 @@ typedef struct name_server
     int id;
     jdns_address_t *address;
     int port;
+    int mdns_group;
 } name_server_t;
 
 static void name_server_delete(name_server_t *ns);
@@ -675,11 +638,16 @@ query_t *query_new()
     q->req_ids_count = 0;
     q->req_ids = 0;
     q->qname = 0;
+    q->servers_sent_count = 0;
+    q->servers_sent = 0;
     q->servers_tried_count = 0;
     q->servers_tried = 0;
     q->servers_failed_count = 0;
     q->servers_failed = 0;
     q->nxdomain = 0;
+    q->nxdomain_received = 0;
+    q->nxdomain_ttl = 0;
+    q->nxdomain_aliases = 0;
     q->async_inflight = 0;
     q->cname_chain_count = 0;
     q->cname_parent = 0;
@@ -696,10 +664,12 @@ void query_delete(query_t *q)
         free(q->req_ids);
     if(q->qname)
         free(q->qname);
+    free(q->servers_sent);
     if(q->servers_tried)
         free(q->servers_tried);
     if(q->servers_failed)
         free(q->servers_failed);
+    jdns_response_delete(q->nxdomain_aliases);
     jdns_response_delete(q->mul_known);
     jdns_free(q);
 }
@@ -771,6 +741,10 @@ void query_name_server_gone(query_t *q, int ns_id)
 {
     int pos;
 
+    pos = _intarray_indexOf(q->servers_sent, q->servers_sent_count, ns_id);
+    if(pos != -1)
+        _intarray_remove(&q->servers_sent, &q->servers_sent_count, pos);
+
     pos = _intarray_indexOf(q->servers_tried, q->servers_tried_count, ns_id);
     if(pos != -1)
         _intarray_remove(&q->servers_tried, &q->servers_tried_count, pos);
@@ -820,14 +794,18 @@ void datagram_delete(datagram_t *a)
     jdns_free(a);
 }
 
+// RFC 2308 section 5. NXDOMAIN applies to all types at this name.
+// A missing record with an ordinary qtype denotes NODATA for that type.
+#define CACHE_NXDOMAIN (-1)
+
 typedef struct cache_item
 {
     void (*dtor)(void *);
     unsigned char *qname;
     int qtype;
-    int time_start;
+    int64_t time_start;
     int ttl;
-    jdns_rr_t *record; // if zero, nxdomain is assumed
+    jdns_rr_t *record;
 } cache_item_t;
 
 void cache_item_delete(cache_item_t *e);
@@ -915,7 +893,8 @@ jdns_session_t *jdns_session_new(jdns_callbacks_t *callbacks)
     s->shutdown = 0;
     s->next_qid = 0;
     s->next_req_id = 1;
-    s->last_time = 0;
+    s->previous_tick = 0;
+    s->elapsed_ms = 0;
     s->next_timer = 0;
     s->next_name_server_id = 0;
     s->handle = 0;
@@ -991,7 +970,7 @@ static void _unicast_cancel(jdns_session_t *s, query_t *q);
 
 
 
-static int jdns_step_unicast(jdns_session_t *s, int now);
+static int jdns_step_unicast(jdns_session_t *s, int64_t now);
 
 
 static void _hold_req_id(jdns_session_t *s, int req_id)
@@ -1282,7 +1261,11 @@ int jdns_set_nameservers(jdns_session_t *s, const jdns_nameserverlist_t *nslist)
         }
         else
         {
+            jdns_address_t *group = i->address->isIpv6
+                ? jdns_address_multicast6_new() : jdns_address_multicast4_new();
             ns = name_server_new();
+            ns->mdns_group = i->port == JDNS_MULTICAST_PORT && jdns_address_cmp(i->address, group);
+            jdns_address_delete(group);
             ns->id = get_next_name_server_id(s);
             ns->address = jdns_address_copy(i->address);
             ns->port = i->port;
@@ -1332,12 +1315,29 @@ void jdns_probe(jdns_session_t *s)
 
 int jdns_query(jdns_session_t *s, const unsigned char *name, int rtype)
 {
+    int id;
+    jdns_string_t *qname;
     if(!s || !s->initialized || !name)
         return -1;
+    qname = rtype >= 1 && rtype <= 65535 ? jdns_packet_query_name(name) : 0;
+    if(!qname)
+    {
+        /* Preserve the asynchronous error and cancellation contract, even
+         * when there is no valid wire request to give the transport. */
+        jdns_event_t *event = jdns_event_new();
+        id = get_next_req_id(s);
+        event->type = JDNS_EVENT_RESPONSE;
+        event->id = id;
+        event->status = JDNS_STATUS_ERROR;
+        _append_event_and_hold_id(s, event);
+        return id;
+    }
     if(s->mode == 0)
-        return _unicast_query(s, name, rtype);
+        id = _unicast_query(s, qname->data, rtype);
     else
-        return _multicast_query(s, name, rtype);
+        id = _multicast_query(s, qname->data, rtype);
+    jdns_string_delete(qname);
+    return id;
 }
 
 static void _remove_events(jdns_session_t *s, int event_type, int id)
@@ -1431,8 +1431,6 @@ void jdns_cancel_publish(jdns_session_t *s, int id)
 
 int jdns_step(jdns_session_t *s)
 {
-    int now, passed;
-    int ret;
     if(!s || !s->initialized)
         return 0;
 
@@ -1440,18 +1438,9 @@ int jdns_step(jdns_session_t *s)
     if(s->shutdown == 2)
         return 0;
 
-    now = s->cb.time_now(s, s->cb.app);
-    passed = now - s->last_time;
-
-    _debug_line(s, "passed: %d", passed);
-
     if(s->mode == 0)
-        ret = jdns_step_unicast(s, now);
-    else
-        ret = jdns_step_multicast(s, now);
-
-    s->last_time = now;
-    return ret;
+        return jdns_step_unicast(s, jdns_now(s));
+    return jdns_step_multicast(s);
 }
 
 int jdns_next_timer(jdns_session_t *s)
@@ -1552,7 +1541,7 @@ void _remove_query_datagrams(jdns_session_t *s, const query_t *q)
     }
 }
 
-void _process_message(jdns_session_t *s, jdns_packet_t *p, int now, query_t *q, name_server_t *ns);
+void _process_message(jdns_session_t *s, jdns_packet_t *p, int64_t now, query_t *q, name_server_t *ns);
 
 /* Locate the one on-wire query belonging to the asynchronous transport.
  * User-facing request IDs can share a query because JDNS deduplicates them. */
@@ -1610,12 +1599,23 @@ int jdns_async_fail(jdns_session_t *s, int request_id, int status)
     return 1;
 }
 
+/* A transaction ID alone cannot identify the question (RFC 5452 §9.1). */
+static int matches_unicast_reply(const jdns_packet_t *packet, const query_t *q)
+{
+    const jdns_packet_question_t *question;
+    if(!packet->opts.qr || packet->opts.opcode != 0 || packet->id != q->dns_id ||
+       packet->qdcount != 1 || packet->questions->count != 1)
+        return 0;
+    question = (const jdns_packet_question_t *)packet->questions->item[0];
+    return question->qclass == 1 && question->qtype == q->qtype &&
+           jdns_domain_cmp((const unsigned char *)question->qname->data, q->qname);
+}
+
 int jdns_async_complete(jdns_session_t *s, int request_id,
     const unsigned char *data, int size)
 {
     query_t *q = _find_async_query(s, request_id);
     jdns_packet_t *packet;
-    jdns_packet_question_t *question;
 
     if(!q)
         return 0;
@@ -1626,14 +1626,8 @@ int jdns_async_complete(jdns_session_t *s, int request_id,
         return 0;
     }
 
-    /* Never accept an otherwise valid reply for a different request, even
-       if its 16-bit transaction ID was accidentally reused by the backend. */
-    question = packet->questions->count == 1
-        ? (jdns_packet_question_t *)packet->questions->item[0] : 0;
-    if(!packet->opts.qr || packet->opts.opcode != 0 || packet->id != q->dns_id ||
-       packet->qdcount != 1 || !question ||
-       question->qclass != 1 || question->qtype != q->qtype ||
-       !jdns_domain_cmp((const unsigned char *)question->qname->data, q->qname))
+    /* Any stream fallback belongs to the native transport. */
+    if(packet->opts.tc || !matches_unicast_reply(packet, q))
     {
         jdns_packet_delete(packet);
         jdns_async_fail(s, request_id, JDNS_STATUS_ERROR);
@@ -1641,42 +1635,46 @@ int jdns_async_complete(jdns_session_t *s, int request_id,
     }
 
     q->async_inflight = 0;
-    _process_message(s, packet, s->cb.time_now(s, s->cb.app), q, 0);
+    _process_message(s, packet, jdns_now(s), q, 0);
     jdns_packet_delete(packet);
     return 1;
 }
 
 
 // return 1 if 'q' should be deleted, 0 if not
-int _process_response(jdns_session_t *s, jdns_response_t *r, int nxdomain, int now, query_t *q);
+int _process_response(jdns_session_t *s, jdns_response_t *r, int nxdomain, int64_t now, query_t *q);
 
-jdns_response_t *_cache_get_response(jdns_session_t *s, const unsigned char *qname, int qtype, int *_lowest_timeleft)
+static jdns_response_t *cache_get_response(jdns_session_t *s, const unsigned char *qname, int qtype,
+                                           int64_t now, int *nxdomain)
 {
     int n;
-    int lowest_timeleft = -1;
-    int now = s->cb.time_now(s, s->cb.app);
     jdns_response_t *r = 0;
+    *nxdomain = 0;
     for(n = 0; n < s->cache->count; ++n)
     {
         cache_item_t *i = (cache_item_t *)s->cache->item[n];
-        if(jdns_domain_cmp(i->qname, qname) && i->qtype == qtype)
+        int64_t left;
+        // Only a positive CNAME can answer a query for a different type.
+        if(i->qtype != qtype && i->qtype != CACHE_NXDOMAIN && !(i->record && i->qtype == JDNS_RTYPE_CNAME))
+            continue;
+        if(!jdns_domain_cmp(i->qname, qname))
+            continue;
+        left = i->ttl * 1000 - (now - i->time_start);
+        if(left <= 0)
+            continue;
+        if(!r)
+            r = jdns_response_new();
+        if(!i->record)
         {
-            int passed, timeleft;
-
-            if(!r)
-                r = jdns_response_new();
-
-            if(i->record)
-                jdns_response_append_answer(r, i->record);
-
-            passed = now - i->time_start;
-            timeleft = (i->ttl * 1000) - passed;
-            if(lowest_timeleft == -1 || timeleft < lowest_timeleft)
-                lowest_timeleft = timeleft;
+            *nxdomain = i->qtype == CACHE_NXDOMAIN;
+            break;
         }
+
+        // Age the returned copy only. Re-reading the cache cannot extend
+        // the lifetime of an RRset or subtract its age a second time.
+        jdns_response_append_answer(r, i->record);
+        r->answerRecords[r->answerCount - 1]->ttl = (int)(left / 1000);
     }
-    if(_lowest_timeleft)
-        *_lowest_timeleft = lowest_timeleft;
     return r;
 }
 
@@ -1720,7 +1718,6 @@ query_t *_get_query(jdns_session_t *s, const unsigned char *qname, int qtype, in
     q->dns_id = -1;
     q->time_start = 0;
     q->time_next = 0;
-    q->trycache = 1;
     q->retrying = 0;
     list_insert(s->queries, q, -1);
 
@@ -1732,7 +1729,6 @@ query_t *_get_query(jdns_session_t *s, const unsigned char *qname, int qtype, in
 
 int _unicast_query(jdns_session_t *s, const unsigned char *name, int qtype)
 {
-    unsigned char *qname;
     query_t *q;
     int req_id;
     jdns_string_t *str;
@@ -1741,12 +1737,9 @@ int _unicast_query(jdns_session_t *s, const unsigned char *name, int qtype)
     _debug_line(s, "query input: [%s]", str->data);
     jdns_string_delete(str);
 
-    qname = _fix_input(name);
-
-    q = _get_query(s, qname, qtype, 0);
+    q = _get_query(s, name, qtype, 0);
     req_id = get_next_req_id(s);
     query_add_req_id(q, req_id);
-    free(qname);
     return req_id;
 }
 
@@ -1779,7 +1772,7 @@ void _unicast_cancel(jdns_session_t *s, query_t *q)
         //  reply, even if the user is not currently
         //  interested.
         q->step = -1;
-        q->time_start = s->cb.time_now(s, s->cb.app);
+        q->time_start = jdns_now(s);
         q->time_next = 60000;
     }
 }
@@ -1851,12 +1844,22 @@ int _queue_packet(jdns_session_t *s, query_t *q, const name_server_t *ns)
 }
 
 // return 1 if packets still need to be written
-int _unicast_do_writes(jdns_session_t *s, int now);
+int _unicast_do_writes(jdns_session_t *s, int64_t now);
 
 // return 1 if packets still need to be read
-int _unicast_do_reads(jdns_session_t *s, int now);
+int _unicast_do_reads(jdns_session_t *s, int64_t now);
 
-int jdns_step_unicast(jdns_session_t *s, int now)
+/* Durations are bounded by the retry policy and JDNS_TTL_MAX. Avoid
+ * narrowing the elapsed time after an arbitrarily long sleep. */
+static int remaining_ms(int64_t now, int64_t start, int duration)
+{
+    int64_t elapsed = now - start;
+    if(elapsed <= 0)
+        return duration;
+    return elapsed >= duration ? 0 : duration - (int)elapsed;
+}
+
+int jdns_step_unicast(jdns_session_t *s, int64_t now)
 {
     int n;
     int need_read = 0;
@@ -1897,10 +1900,7 @@ int jdns_step_unicast(jdns_session_t *s, int now)
         query_t *q = (query_t *)(s->queries->item[n]);
         if(q->time_start != -1)
         {
-            int qpassed = now - q->time_start;
-            int timeleft = q->time_next - qpassed;
-            if(timeleft < 0)
-                timeleft = 0;
+            int timeleft = remaining_ms(now, q->time_start, q->time_next);
 
             if(smallest_time == -1 || timeleft < smallest_time)
                 smallest_time = timeleft;
@@ -1909,10 +1909,7 @@ int jdns_step_unicast(jdns_session_t *s, int now)
     for(n = 0; n < s->cache->count; ++n)
     {
         cache_item_t *i = (cache_item_t *)(s->cache->item[n]);
-        int passed = now - i->time_start;
-        int timeleft = (i->ttl * 1000) - passed;
-        if(timeleft < 0)
-            timeleft = 0;
+        int timeleft = remaining_ms(now, i->time_start, i->ttl * 1000);
 
         if(smallest_time == -1 || timeleft < smallest_time)
             smallest_time = timeleft;
@@ -1934,7 +1931,7 @@ int jdns_step_unicast(jdns_session_t *s, int now)
     return flags;
 }
 
-int _unicast_do_writes(jdns_session_t *s, int now)
+int _unicast_do_writes(jdns_session_t *s, int64_t now)
 {
     int need_write = 0;
     int n, k;
@@ -1942,7 +1939,7 @@ int _unicast_do_writes(jdns_session_t *s, int now)
     for(n = 0; n < s->queries->count; ++n)
     {
         query_t *q;
-        int qpassed, timeleft;
+        int timeleft;
         int giveup;
         name_server_t *ns;
         int already_sending;
@@ -1953,52 +1950,18 @@ int _unicast_do_writes(jdns_session_t *s, int now)
         if(q->time_start == -1)
             continue;
 
-        qpassed = now - q->time_start;
-        timeleft = q->time_next - qpassed;
-        if(timeleft < 0)
-            timeleft = 0;
-        _debug_line(s, "[%d] time_start/next=%d/%d (left=%d)", q->id, q->time_start, q->time_next, timeleft);
+        timeleft = remaining_ms(now, q->time_start, q->time_next);
+        _debug_line(s, "[%d] next=%d (left=%d)", q->id, q->time_next, timeleft);
         if(timeleft > 0)
             continue;
 
-        if(q->trycache)
+        if(q->step != -1)
         {
-            // is it cached?
-            int lowest_timeleft;
-            int qtype = q->qtype;
-            jdns_response_t *r;
-
-            r = _cache_get_response(s, q->qname, qtype, &lowest_timeleft);
-
-            // not found?  try cname
-            if(!r)
-            {
-                qtype = JDNS_RTYPE_CNAME;
-                r = _cache_get_response(s, q->qname, qtype, &lowest_timeleft);
-            }
-
+            int nxdomain;
+            jdns_response_t *r = cache_get_response(s, q->qname, q->qtype, now, &nxdomain);
             if(r)
             {
-                int nxdomain;
-
                 _debug_line(s, "[%d] using cached answer", q->id);
-
-                // are any of the records about to expire in 3 minutes?
-                //  assume the client is interested in this record and
-                //  query it again "in the background" (but only
-                //  if we are not already doing so)
-                if(lowest_timeleft < (3 * 60 * 1000) && !_find_first_active_query(s, q->qname, q->qtype))
-                {
-                    query_t *new_q;
-
-                    _debug_line(s, "requerying for cached item about to expire");
-
-                    new_q = _get_query(s, q->qname, q->qtype, 1);
-                    new_q->retrying = 1; // slow it down
-                    new_q->trycache = 0; // don't use the cache for this
-                }
-
-                nxdomain = r->answerCount == 0 ? 1 : 0;
                 if(_process_response(s, r, nxdomain, -1, q))
                 {
                     _remove_query_datagrams(s, q);
@@ -2235,6 +2198,8 @@ int _unicast_do_writes(jdns_session_t *s, int now)
             break;
         }
 
+        if(_intarray_indexOf(a->query->servers_sent, a->query->servers_sent_count, a->ns_id) == -1)
+            _intarray_add(&a->query->servers_sent, &a->query->servers_sent_count, a->ns_id);
         list_remove(s->outgoing, a);
         --n; // adjust position
     }
@@ -2242,7 +2207,7 @@ int _unicast_do_writes(jdns_session_t *s, int now)
     return need_write;
 }
 
-void _cache_add(jdns_session_t *s, const unsigned char *qname, int qtype, int time_start, int ttl, const jdns_rr_t *record)
+static void cache_add(jdns_session_t *s, const unsigned char *qname, int qtype, int64_t time_start, int ttl, const jdns_rr_t *record)
 {
     cache_item_t *i;
     jdns_string_t *str;
@@ -2264,57 +2229,86 @@ void _cache_add(jdns_session_t *s, const unsigned char *qname, int qtype, int ti
     jdns_string_delete(str);
 }
 
-void _cache_remove_all_of_kind(jdns_session_t *s, const unsigned char *qname, int qtype)
+// Replace a complete RRset, including contradictory negative entries.
+// A CNAME and ordinary data cannot coexist at the same name (RFC 2181).
+static void cache_invalidate(jdns_session_t *s, const unsigned char *qname, int qtype, int alias)
 {
     int n;
-    for(n = 0; n < s->cache->count; ++n)
+    for(n = s->cache->count - 1; n >= 0; --n)
     {
         cache_item_t *i = (cache_item_t *)s->cache->item[n];
-        if(jdns_domain_cmp(i->qname, qname) && i->qtype == qtype)
-        {
-            jdns_string_t *str = _make_printable_cstr((const char *)i->qname);
-            _debug_line(s, "cache del [%s]", str->data);
-            jdns_string_delete(str);
+        if((alias || qtype == CACHE_NXDOMAIN || i->qtype == CACHE_NXDOMAIN || i->qtype == qtype
+            || (i->qtype == JDNS_RTYPE_CNAME && i->record)) && jdns_domain_cmp(i->qname, qname))
             list_remove(s->cache, i);
-            --n; // adjust position
-        }
     }
 }
 
-void _cache_remove_all_of_record(jdns_session_t *s, const jdns_rr_t *record)
+static void cache_rrset(jdns_session_t *s, const jdns_response_t *r, int64_t now)
 {
     int n;
-    for(n = 0; n < s->cache->count; ++n)
+    const jdns_rr_t *first = r->answerRecords[0];
+    int ttl = _min(first->ttl, JDNS_TTL_MAX);
+    cache_invalidate(s, first->owner, first->type, first->type == JDNS_RTYPE_CNAME);
+    // Never return just part of a cached RRset when cache space is tight.
+    if(r->answerCount > JDNS_CACHE_MAX - s->cache->count)
+        return;
+    for(n = 0; n < r->answerCount; ++n)
+        cache_add(s, first->owner, first->type, now, ttl, r->answerRecords[n]);
+}
+
+static void cache_nxdomain(jdns_session_t *s, const query_t *q, int64_t now)
+{
+    int k;
+    // RFC 2308 section 1. Only the final target is nonexistent.
+    // All TTLs start at receipt, before possible server retries.
+    const unsigned char *name = q->qname;
+    int64_t received = q->nxdomain_received;
+    if(q->nxdomain_aliases)
     {
-        cache_item_t *i = (cache_item_t *)s->cache->item[n];
-        if(i->record && _cmp_rr(i->record, record))
+        for(k = 0; k < q->nxdomain_aliases->answerCount; ++k)
         {
-            jdns_string_t *str = _make_printable_cstr((const char *)i->qname);
-            _debug_line(s, "cache del [%s]", str->data);
-            jdns_string_delete(str);
-            list_remove(s->cache, i);
-            --n; // adjust position
+            const jdns_rr_t *rr = q->nxdomain_aliases->answerRecords[k];
+            int ttl = _min(rr->ttl, JDNS_TTL_MAX);
+            if(received + ttl * 1000 > now)
+            {
+                cache_invalidate(s, rr->owner, rr->type, 1);
+                cache_add(s, rr->owner, rr->type, received, ttl, rr);
+            }
+            name = rr->data.name;
         }
+    }
+    if(received + q->nxdomain_ttl * 1000 > now)
+    {
+        cache_invalidate(s, name, CACHE_NXDOMAIN, 0);
+        cache_add(s, name, CACHE_NXDOMAIN, received, q->nxdomain_ttl, 0);
     }
 }
 
-// same as _cache_add, but make sure the exact same record (name AND value)
-//   isn't stored twice, and make sure no more than one cname record per name
-//   is stored.
-void _cache_add_no_dups(jdns_session_t *s, const unsigned char *qname, int qtype, int time_start, int ttl, const jdns_rr_t *record)
+static name_server_t *reply_source(const jdns_session_t *s, const query_t *q,
+                                    const jdns_address_t *addr, int port)
 {
-    if(qtype == JDNS_RTYPE_CNAME)
-        _cache_remove_all_of_kind(s, qname, qtype);
-    else
-        _cache_remove_all_of_record(s, record);
-
-    _cache_add(s, qname, qtype, time_start, ttl, record);
+    name_server_t *group = 0;
+    int k;
+    for(k = 0; k < s->name_servers->count; ++k)
+    {
+        name_server_t *ns = (name_server_t *)s->name_servers->item[k];
+        if(ns->port != port || ns->address->isIpv6 != addr->isIpv6 ||
+           _intarray_indexOf(q->servers_sent, q->servers_sent_count, ns->id) == -1)
+            continue;
+        if(jdns_address_cmp(ns->address, addr))
+            return ns;
+        /* Legacy unicast mDNS replies come from a responder on the link,
+           not from the group address (RFC 6762 §6.7). */
+        if(ns->mdns_group)
+            group = ns;
+    }
+    return group;
 }
 
-int _unicast_do_reads(jdns_session_t *s, int now)
+int _unicast_do_reads(jdns_session_t *s, int64_t now)
 {
     int need_read;
-    int n, k;
+    int n;
 
     // let's always ask for reads, just so the user doesn't have to
     //  worry about what should happen to incoming packets otherwise
@@ -2383,56 +2377,13 @@ int _unicast_do_reads(jdns_session_t *s, int now)
             }
         }
 
-        if(q)
-        {
-            // what name server did it come from?
-            for(k = 0; k < s->name_servers->count; ++k)
-            {
-                name_server_t *i = (name_server_t *)s->name_servers->item[k];
-                if(jdns_address_cmp(i->address, addr) && i->port == port)
-                {
-                    ns = i;
-                    break;
-                }
-            }
-
-            // none? maybe that's because we're using unicast
-            //   over multicast, where responses always come
-            //   from an unexpected address
-            if(!ns && s->name_servers->count > 0)
-            {
-                name_server_t *i;
-                jdns_address_t *m4, *m6;
-
-                i = (name_server_t *)s->name_servers->item[0];
-                m4 = jdns_address_multicast4_new();
-                m6 = jdns_address_multicast6_new();
-                if(jdns_address_cmp(i->address, m4) || jdns_address_cmp(i->address, m6))
-                    ns = i;
-                jdns_address_delete(m4);
-                jdns_address_delete(m6);
-            }
-
-            // no suitable name server
-            if(!ns)
-            {
-                // setting q = 0 causes the response to be
-                //   ignored.  earlier versions of jdns would
-                //   do this, but now we comment it out because
-                //   the behavior is too strict.
-                //q = 0;
-
-                // instead we'll just print a warning
-                _debug_line(s, "warning: response from unexpected nameserver");
-            }
-        }
-
+        if(q && matches_unicast_reply(packet, q))
+            ns = reply_source(s, q, addr, port);
         jdns_address_delete(addr);
 
-        // no queries?  eat the packet
-        if(!q)
+        if(!ns)
         {
-            _debug_line(s, "no such query for packet");
+            _debug_line(s, "ignoring unmatched DNS response");
             jdns_packet_delete(packet);
             continue;
         }
@@ -2444,119 +2395,226 @@ int _unicast_do_reads(jdns_session_t *s, int now)
     return need_read;
 }
 
-void _process_message(jdns_session_t *s, jdns_packet_t *packet, int now, query_t *q, name_server_t *ns)
+// Presentation names can contain escaped dots. Only a label boundary
+// before an enclosing zone counts, including the root zone.
+static int zone_covers(const unsigned char *zone, const unsigned char *name)
 {
-    int authoritative;
-    int truncated;
-    int recursion_desired;
-    int answer_section_ok;
-    jdns_response_t *r;
-
-    if(packet->opts.opcode != 0)
+    const unsigned char *label = name;
+    if(zone[0] == '.' && !zone[1])
+        return 1;
+    while(*label)
     {
-        _debug_line(s, "opcode != 0, discarding");
-        return;
+        if(jdns_domain_cmp(zone, label))
+            return 1;
+        while(*label && *label != '.')
+        {
+            if(*label == '\\' && label[1])
+                ++label;
+            ++label;
+        }
+        if(*label)
+            ++label;
     }
+    return 0;
+}
 
-    // we don't test RA (recursion available)
-    // we don't test the extra Z fields
+// RFC 2308 sections 3 and 5. A zero TTL is a valid denial for this
+// transaction only. Return -1 for a referral or unusable authority data.
+static int negative_ttl(const jdns_packet_t *packet, const unsigned char *name, int *has_soa)
+{
+    const jdns_packet_resource_t *soa = 0;
+    int n, at = 0, referral = 0;
+    unsigned long minimum = 0;
+    *has_soa = 0;
+    for(n = 0; n < packet->authorityRecords->count; ++n)
+    {
+        const jdns_packet_resource_t *rr = (const jdns_packet_resource_t *)packet->authorityRecords->item[n];
+        if(rr->qclass != 1)
+            continue;
+        if(rr->qtype == JDNS_RTYPE_NS)
+            referral = 1;
+        if(rr->qtype == 6) // SOA
+        {
+            if(soa || !zone_covers(rr->qname->data, name))
+                return -1;
+            soa = rr;
+        }
+    }
+    if(!soa)
+        return referral ? -1 : 0;
 
-    authoritative = packet->opts.aa;
-    truncated = packet->opts.tc;
-    recursion_desired = packet->opts.rd;
-    answer_section_ok = 0;
-    if(packet->qdcount == packet->questions->count && packet->ancount == packet->answerRecords->count)
-        answer_section_ok = 1;
+    // MNAME and RNAME may use packet compression. Five 32-bit numbers
+    // follow them, ending with MINIMUM.
+    for(n = 0; n < 2; ++n)
+    {
+        jdns_string_t *field;
+        if(!jdns_packet_resource_read_name(soa, packet, &at, &field))
+            return -1;
+        jdns_string_delete(field);
+    }
+    if(soa->rdlength - at != 20)
+        return -1;
+    for(n = at + 16; n < soa->rdlength; ++n)
+        minimum = (minimum << 8) | soa->rdata[n];
+    *has_soa = 1;
+    if(minimum > soa->ttl)
+        minimum = soa->ttl;
+    return _min((int)minimum, JDNS_TTL_MAX);
+}
 
-    r = 0;
+// Read only answers connected to the question. An unrelated answer or an
+// additional record must never seed a later query. Do not cache a partial
+// RRset when a member fails to decode.
+static jdns_response_t *unicast_rrset(const jdns_packet_t *packet, const unsigned char *name, int type)
+{
+    int n;
+    jdns_response_t *r = jdns_response_new();
+    for(n = 0; n < packet->answerRecords->count; ++n)
+    {
+        const jdns_packet_resource_t *res = (const jdns_packet_resource_t *)packet->answerRecords->item[n];
+        jdns_rr_t *rr;
+        int k;
+        if(res->qclass != 1 || !jdns_domain_cmp(res->qname->data, name))
+            continue;
+        if(type != JDNS_RTYPE_ANY && res->qtype != type && res->qtype != JDNS_RTYPE_CNAME)
+            continue;
+        rr = jdns_rr_from_resource(res, packet);
+        if(!rr)
+            goto error;
+        for(k = 0; k < r->answerCount; ++k)
+        {
+            if(_cmp_rr(r->answerRecords[k], rr))
+            {
+                r->answerRecords[k]->ttl = _min(r->answerRecords[k]->ttl, rr->ttl);
+                break;
+            }
+        }
+        if(k == r->answerCount)
+            jdns_response_append_answer(r, rr);
+        jdns_rr_delete(rr);
+        if(type != JDNS_RTYPE_ANY && r->answerCount > 1
+           && (res->qtype == JDNS_RTYPE_CNAME || r->answerRecords[0]->type == JDNS_RTYPE_CNAME))
+            goto error;
+    }
+    if(type != JDNS_RTYPE_ANY && r->answerCount > 1)
+    {
+        // RFC 2181 section 5.2. Use one lifetime for the entire RRset.
+        int ttl = r->answerRecords[0]->ttl;
+        for(n = 1; n < r->answerCount; ++n)
+            ttl = _min(ttl, r->answerRecords[n]->ttl);
+        for(n = 0; n < r->answerCount; ++n)
+            r->answerRecords[n]->ttl = ttl;
+    }
+    return r;
 
-    // nxdomain
+error:
+    jdns_response_delete(r);
+    return 0;
+}
+
+static jdns_response_t *unicast_answer(jdns_session_t *s, const jdns_packet_t *packet, query_t *q, int64_t now)
+{
+    const unsigned char *name = q->qname;
+    jdns_response_t *aliases[JDNS_CNAME_MAX];
+    jdns_response_t *r;
+    int n, count = 0;
     if(packet->opts.rcode == 3)
     {
-        // treat nxdomain as a generic error, but at the same time flag
-        //   the fact that it was received.  this ensures that
-        //   resolving keeps going, in case the user has multiple dns
-        //   servers and one of them reports nxdomain when a later one
-        //   would succeed.  if all of the servers fail then this flag
-        //   can be used at the end to report nxdomain instead of a
-        //   generic error.
+        // Do not commit any part of this denial until other servers have
+        // had a chance to return a positive response.
         q->nxdomain = 1;
+        q->nxdomain_received = now;
+        q->nxdomain_ttl = 0;
+        jdns_response_delete(q->nxdomain_aliases);
+        q->nxdomain_aliases = 0;
     }
-    // normal
-    else if(packet->opts.rcode == 0)
+    for(;;)
     {
-        int at_least_something;
-        int success;
+        r = unicast_rrset(packet, name, q->qtype);
+        if(!r)
+            goto done;
+        if(q->qtype == JDNS_RTYPE_ANY || q->qtype == JDNS_RTYPE_CNAME
+           || !r->answerCount || r->answerRecords[0]->type != JDNS_RTYPE_CNAME)
+            break;
+        if(count + q->cname_chain_count >= JDNS_CNAME_MAX)
+            goto error;
+        aliases[count++] = r;
+        name = r->answerRecords[0]->data.name;
+    }
 
-        r = _packet2response(packet, q->qname, q->qtype, 0xffff);
-        at_least_something = 0;
-        if(r->answerCount > 0)
-            at_least_something = 1;
-        _print_records(s, r, q->qname);
-
-        success = 0;
-        if(at_least_something)
+    if(r->answerCount && packet->opts.rcode == 3)
+        goto error;
+    if(!r->answerCount)
+    {
+        int has_soa;
+        int ttl = negative_ttl(packet, name, &has_soa);
+        if(packet->opts.rcode == 3)
         {
-            success = 1;
+            if(ttl > 0 && (count || !packet->ancount))
+            {
+                q->nxdomain_ttl = ttl;
+                if(count)
+                {
+                    q->nxdomain_aliases = jdns_response_new();
+                    for(n = 0; n < count; ++n)
+                        jdns_response_append_answer(q->nxdomain_aliases, aliases[n]->answerRecords[0]);
+                }
+            }
+            goto error;
+        }
+        if(count && !has_soa)
+        {
+            // The packet only carried aliases. Follow the final one using
+            // the regular child-query path, even when its TTL is zero.
+            jdns_response_delete(r);
+            r = aliases[--count];
+            q->cname_chain_count += count;
         }
         else
         {
-            // note: why does qdns care about recursion_desired here?
-            if(authoritative && recursion_desired)
-                success = 1;
-        }
-
-        if(!success)
-        {
-            jdns_response_delete(r);
-            r = 0;
+            if(ttl < 0 || (!count && packet->ancount))
+                goto error;
+            if(q->qtype != JDNS_RTYPE_ANY)
+            {
+                cache_invalidate(s, name, q->qtype, 0);
+                cache_add(s, name, q->qtype, now, ttl, 0);
+            }
         }
     }
 
-    // caching
-    if(r)
+    // Validate the entire chain before committing any of its RRsets.
+    for(n = 0; n < count; ++n)
+        cache_rrset(s, aliases[n], now);
+    if(q->qtype != JDNS_RTYPE_ANY && r->answerCount)
+        cache_rrset(s, r, now);
+    goto done;
+
+error:
+    jdns_response_delete(r);
+    r = 0;
+done:
+    for(n = 0; n < count; ++n)
+        jdns_response_delete(aliases[n]);
+    return r;
+}
+
+void _process_message(jdns_session_t *s, jdns_packet_t *packet, int64_t now, query_t *q, name_server_t *ns)
+{
+    jdns_response_t *r = 0;
+    if(packet->opts.opcode != 0)
+        return;
+
+    // A truncated reply is a server failure, even if all declared records
+    // happen to fit. Never pass its contents to the answer or cache paths.
+    if(!packet->opts.tc && (packet->opts.rcode == 0 || packet->opts.rcode == 3))
     {
-        int cache_answers;
-        int cache_additional;
-
-        // clear past items
-        _cache_remove_all_of_kind(s, q->qname, q->qtype);
-
-        cache_answers = 1;
-        cache_additional = 1;
-
-        // if truncated, we may not want to cache
-        if(truncated)
+        r = unicast_answer(s, packet, q, now);
+        if(r)
         {
-            cache_additional = 0;
-            if(!answer_section_ok)
-                cache_answers = 0;
-        }
-
-        if(cache_answers)
-        {
-            int n;
-            for(n = 0; n < r->answerCount; ++n)
-            {
-                jdns_rr_t *record = r->answerRecords[n];
-                _cache_add_no_dups(s, q->qname, record->type, now, _min(record->ttl, JDNS_TTL_MAX), record);
-            }
-        }
-
-        if(cache_additional)
-        {
-            int n;
-            for(n = 0; n < r->additionalCount; ++n)
-            {
-                jdns_rr_t *record = r->additionalRecords[n];
-                _cache_add_no_dups(s, record->owner, record->type, now, _min(record->ttl, JDNS_TTL_MAX), record);
-            }
+            append_supplementary(packet, r, 0xffff);
+            _print_records(s, r, q->qname);
         }
     }
-
-    // don't pass authority/additional records upwards
-    if(r)
-        jdns_response_remove_extra(r);
 
     // this server returned an error?
     if(!r && ns)
@@ -2568,7 +2626,8 @@ void _process_message(jdns_session_t *s, jdns_packet_t *packet, int now, query_t
         if(!query_server_tried(q, ns->id))
             query_add_server_tried(q, ns->id);
 
-        query_add_server_failed(q, ns->id);
+        if(!query_server_failed(q, ns->id))
+            query_add_server_failed(q, ns->id);
     }
 
     if(_process_response(s, r, 0, now, q))
@@ -2582,7 +2641,7 @@ void _process_message(jdns_session_t *s, jdns_packet_t *packet, int now, query_t
 
 // 'r' can be null, for processing an error
 // 'now' can be -1, if processing a cached response ('r' always non-null)
-int _process_response(jdns_session_t *s, jdns_response_t *r, int nxdomain, int now, query_t *q)
+int _process_response(jdns_session_t *s, jdns_response_t *r, int nxdomain, int64_t now, query_t *q)
 {
     int k;
     int do_error = 0;
@@ -2613,13 +2672,7 @@ int _process_response(jdns_session_t *s, jdns_response_t *r, int nxdomain, int n
         if(q->nxdomain)
         {
             do_nxdomain = 1;
-
-            // cache nxdomain for 1 minute
-            if(q->qtype != JDNS_RTYPE_ANY && now != -1)
-            {
-                _cache_remove_all_of_kind(s, q->qname, q->qtype);
-                _cache_add(s, q->qname, q->qtype, now, 60, 0);
-            }
+            cache_nxdomain(s, q, now);
         }
     }
     else if(nxdomain)
@@ -2653,7 +2706,7 @@ int _process_response(jdns_session_t *s, jdns_response_t *r, int nxdomain, int n
                 jdns_event_t *event = jdns_event_new();
                 event->type = JDNS_EVENT_RESPONSE;
                 event->id = cq->req_ids[k];
-                event->status = JDNS_STATUS_ERROR;
+                event->status = do_nxdomain ? JDNS_STATUS_NXDOMAIN : JDNS_STATUS_ERROR;
                 _append_event_and_hold_id(s, event);
             }
             list_remove(s->queries, cq);
@@ -2663,7 +2716,7 @@ int _process_response(jdns_session_t *s, jdns_response_t *r, int nxdomain, int n
     }
 
     // all we got was a cname that we didn't ask for?
-    if(r->answerCount == 1 && r->answerRecords[0]->type == JDNS_RTYPE_CNAME && q->qtype != JDNS_RTYPE_CNAME)
+    if(r->answerCount == 1 && r->answerRecords[0]->type == JDNS_RTYPE_CNAME && q->qtype != JDNS_RTYPE_CNAME && q->qtype != JDNS_RTYPE_ANY)
     {
         query_t *new_q;
 

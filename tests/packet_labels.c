@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "jdns_packet.h"
+#include "jdns_p.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -30,8 +30,38 @@ static void check_label(unsigned char prefix, int valid)
     jdns_packet_delete(packet);
 }
 
+static void check_query_names(void)
+{
+    unsigned char escaped[300];
+    int i;
+    jdns_string_t *name;
+    assert(jdns_domain_cmp((const unsigned char *)"Host.I.", (const unsigned char *)"hOST.i."));
+    assert(!jdns_domain_cmp((const unsigned char *)"\xc4.", (const unsigned char *)"\xe4."));
+    assert(!jdns_domain_cmp((const unsigned char *)"a.", (const unsigned char *)"a.b."));
+    name = jdns_packet_query_name((const unsigned char *)"\\065\\.b\\.");
+    assert(name && !strcmp((const char *)name->data, "A\\.b\\.."));
+    jdns_string_delete(name);
+    for(i = 0; i < 63; ++i)
+        memcpy(escaped + 4 * i, "\\001", 4);
+    strcpy((char *)escaped + 252, ".example.");
+    name = jdns_packet_query_name(escaped);
+    assert(name && !strcmp((const char *)name->data, (const char *)escaped));
+    jdns_string_delete(name);
+    memset(escaped, 'x', sizeof(escaped));
+    escaped[63] = escaped[127] = escaped[191] = '.';
+    escaped[253] = 0;
+    name = jdns_packet_query_name(escaped);
+    assert(name && name->size == 254);
+    jdns_string_delete(name);
+    escaped[253] = 'x';
+    escaped[254] = 0;
+    assert(!jdns_packet_query_name(escaped));
+    assert(!jdns_packet_query_name((const unsigned char *)"a..b."));
+}
+
 int main(void)
 {
+    check_query_names();
     check_label(0x40, 0);
     check_label(0x80, 0);
     check_label(0xc0, 1);

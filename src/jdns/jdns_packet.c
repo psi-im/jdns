@@ -368,6 +368,28 @@ static int presentation_to_label(const unsigned char *name, int size, unsigned c
     return -1; // missing the final, unescaped root separator
 }
 
+/* Normalize the user's spelling once, using the same wire size checks
+ * and escaping as imported questions. An escaped final dot is label data. */
+jdns_string_t *jdns_packet_query_name(const unsigned char *name)
+{
+    unsigned char absolute[4 * 255 + 1], wire[MAX_LABEL_LENGTH];
+    jdns_string_t *result;
+    size_t size = _ustrlen(name);
+    int length, at = 0;
+    if(size > 4 * 255)
+        return 0;
+    length = presentation_to_label(name, (int)size, wire);
+    if(length < 0)
+    {
+        memcpy(absolute, name, size);
+        absolute[size] = '.';
+        length = presentation_to_label(absolute, (int)size + 1, wire);
+    }
+    if(length < 0 || !readlabel(wire, length, wire, length, &at, &result))
+        return 0;
+    return result;
+}
+
 int jdns_packet_name_isvalid(const unsigned char *name, size_t size)
 {
     unsigned char label[MAX_LABEL_LENGTH];

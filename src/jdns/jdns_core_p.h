@@ -9,6 +9,7 @@
 #ifndef JDNS_CORE_P_H
 #define JDNS_CORE_P_H
 
+#include <stdint.h>
 #include "jdns_p.h"
 #include "jdns_mdnsd.h"
 
@@ -53,6 +54,10 @@ typedef struct query
     int servers_tried_count;
     int *servers_tried;
 
+    // Actual destinations persist across retries, unlike scheduling state.
+    int servers_sent_count;
+    int *servers_sent;
+
     // which servers we shouldn't try again
     int servers_failed_count;
     int *servers_failed;
@@ -65,13 +70,13 @@ typedef struct query
 
     // flag to indicate if we've received nxdomain as an error so far
     int nxdomain;
+    int64_t nxdomain_received; // milliseconds
+    int nxdomain_ttl; // seconds, zero when the denial is not cacheable
+    jdns_response_t *nxdomain_aliases; // pending until all servers fail
 
     // holds a timeout for the next step (time_start == -1 means no timer)
-    int time_start;
+    int64_t time_start;
     int time_next;
-
-    // whether or not to look in the cache for this query
-    int trycache;
 
     // cname subquerying.  only cname_parent or cname_child may be set,
     //  never both.
@@ -111,7 +116,8 @@ struct jdns_session
     int shutdown;
     int next_qid;
     int next_req_id;
-    int last_time;
+    uint32_t previous_tick;
+    int64_t elapsed_ms;
     int next_timer;
     int next_name_server_id;
     int handle;
@@ -134,6 +140,16 @@ struct jdns_session
     jdns_address_t *maddr;
 };
 
+/* Extend the 32-bit public callback across both signed and unsigned wrap.
+ * Sampling at least once per full period is sufficient. */
+static inline int64_t jdns_now(jdns_session_t *s)
+{
+    uint32_t tick = (uint32_t)s->cb.time_now(s, s->cb.app);
+    s->elapsed_ms += (uint32_t)(tick - s->previous_tick);
+    s->previous_tick = tick;
+    return s->elapsed_ms;
+}
+
 /* Shared resolver helpers consumed by the multicast module. */
 jdns_event_t *jdns_event_new(void);
 int _cmp_rr(const jdns_rr_t *a, const jdns_rr_t *b);
@@ -142,8 +158,7 @@ void _print_packet(jdns_session_t *s, const jdns_packet_t *packet);
 void _print_records(jdns_session_t *s, const jdns_response_t *r, const unsigned char *owner);
 jdns_string_t *_make_printable_cstr(const char *str);
 const char *_qtype2str(int qtype);
-unsigned char *_fix_input(const unsigned char *in);
-jdns_response_t *_packet2response(const jdns_packet_t *packet, const unsigned char *qname, int qtype, int classmask);
+jdns_response_t *mdns_packet_response(const jdns_packet_t *packet);
 void _debug_line(jdns_session_t *s, const char *format, ...);
 void _append_event(jdns_session_t *s, jdns_event_t *event);
 void _append_event_and_hold_id(jdns_session_t *s, jdns_event_t *event);
@@ -166,6 +181,6 @@ int _multicast_publish(jdns_session_t *s, int mode, const jdns_rr_t *rr);
 void _multicast_update_publish(jdns_session_t *s, int id, const jdns_rr_t *rr);
 void _multicast_cancel_publish(jdns_session_t *s, int id);
 void _multicast_flush(jdns_session_t *s);
-int jdns_step_multicast(jdns_session_t *s, int now);
+int jdns_step_multicast(jdns_session_t *s);
 
 #endif /* JDNS_CORE_P_H */
