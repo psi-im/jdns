@@ -1210,10 +1210,15 @@ int jdns_init_unicast(jdns_session_t *s, const jdns_datagram_callbacks_t *callba
 
 int jdns_set_tcp_fallback(jdns_session_t *s, const jdns_tcp_callbacks_t *callbacks)
 {
+    int i;
     if(!s || !s->initialized || s->shutdown || s->mode != 0 ||
-       s->async_unicast || s->queries->count ||
+       s->async_unicast ||
        (callbacks && (!callbacks->tcp_send || !callbacks->tcp_cancel)))
         return 0;
+    // Passive UDP cache listeners cannot start a stream.
+    for(i = 0; i < s->queries->count; ++i)
+        if(((const query_t *)s->queries->item[i])->step != -1)
+            return 0;
     s->tcp.tcp_send = callbacks ? callbacks->tcp_send : 0;
     s->tcp.tcp_cancel = callbacks ? callbacks->tcp_cancel : 0;
     return 1;
@@ -1869,6 +1874,8 @@ int _unicast_query(jdns_session_t *s, const unsigned char *name, int qtype)
 
 void _unicast_cancel(jdns_session_t *s, query_t *q)
 {
+    // A blocked write is still owned by JDNS, including a queued retry.
+    _remove_query_datagrams(s, q);
     /* An asynchronous transport is a request, not a datagram to leave
        running for one minute to opportunistically warm the cache. */
     if(s->async_unicast || q->tcp_server)
@@ -1880,16 +1887,12 @@ void _unicast_cancel(jdns_session_t *s, query_t *q)
             q->async_inflight = 0;
             s->async.cancel(s, s->cb.app, q->id);
         }
-        _remove_query_datagrams(s, q);
         list_remove(s->queries, q);
         return;
     }
-    // didn't even do a step yet?  just remove it
-    if(q->step == 0)
-    {
-        _remove_query_datagrams(s, q);
+    // Only retain a passive listener if a reply can still arrive.
+    if(!q->servers_sent_count || q->dns_id == -1)
         list_remove(s->queries, q);
-    }
     // otherwise, just deactivate
     else
     {
@@ -2736,7 +2739,7 @@ void _process_message(jdns_session_t *s, jdns_packet_t *packet, int64_t now, que
     // the pending stream even if the answer starts a new CNAME lookup.
     if(q->tcp_server)
         detach_tcp(s, q, 1);
-    if(process_answer(s, r, q))
+    if(q->step == -1 || process_answer(s, r, q))
     {
         _remove_query_datagrams(s, q);
         list_remove(s->queries, q);
@@ -2808,6 +2811,7 @@ static int process_answer(jdns_session_t *s, jdns_response_t *r, query_t *q)
             q->cname_child = new_q;
             q->time_start = -1;
             q->dns_id = -1; // don't handle responses
+            _remove_query_datagrams(s, q);
         }
     }
 

@@ -291,6 +291,70 @@ static void expect_status(jdns_session_t *s, int id, int status)
     assert(!jdns_next_event(s));
 }
 
+static void deliver_alias(jdns_session_t *s, Network *net)
+{
+    static const unsigned char cname[] = {
+        0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 8,
+        5, 'a', 'l', 'i', 'a', 's', 0xc0, 17
+    };
+    net->source = 0xc0000201;
+    memcpy(net->reply + net->query_length, cname, sizeof(cname));
+    net->length = net->query_length + (int)sizeof(cname);
+    deliver(s, net, -1);
+}
+
+static void check_cancel_blocked_udp(int retry)
+{
+    Network net = {0};
+    jdns_session_t *s;
+    int id;
+    net.tcp = 1;
+    net.blocked = !retry;
+    s = start(&net, 0, &id);
+    if(retry) {
+        net.blocked = 1;
+        net.now = 810;
+        jdns_step(s);
+        assert(net.source == 0xc0000202);
+    }
+    assert(net.sends == retry);
+    jdns_cancel_query(s, id);
+    assert(jdns_set_tcp_fallback(s, NULL));
+    net.blocked = 0;
+    jdns_set_handle_writable(s, 7);
+    jdns_step(s);
+    assert(net.sends == retry && !jdns_next_event(s));
+    if(retry) {
+        // A reply to the first send may still warm the cache. It must
+        // never start a new request for the cancelled consumer.
+        deliver_alias(s, &net);
+        id = jdns_query(s, (const unsigned char *)"test.local.", JDNS_RTYPE_CNAME);
+        jdns_step(s);
+        assert(net.sends == 1);
+        expect_status(s, id, JDNS_STATUS_SUCCESS);
+    }
+    jdns_session_delete(s);
+}
+
+static void check_alias_during_blocked_retry(void)
+{
+    Network net = {0};
+    int id;
+    jdns_session_t *s = start(&net, 0, &id);
+    net.blocked = 1;
+    net.now = 810;
+    jdns_step(s);
+    assert(net.source == 0xc0000202 && net.sends == 1);
+    deliver_alias(s, &net);
+    net.blocked = 0;
+    jdns_set_handle_writable(s, 7);
+    jdns_step(s);
+    // Only the follow-up is still needed once we know the alias.
+    assert(net.sends == 2 && !memcmp(net.query + 13, "alias", 5));
+    deliver(s, &net, id);
+    jdns_session_delete(s);
+}
+
 static jdns_session_t *pending_denial(Network *net, int *id, int minimum)
 {
     // SOA for local. with a 60 second TTL. The owner and both RDATA
@@ -578,6 +642,9 @@ int main(void)
     check_large_tcp_response();
     check_matching();
     check_pending_and_removed();
+    check_cancel_blocked_udp(0);
+    check_cancel_blocked_udp(1);
+    check_alias_during_blocked_retry();
     check_legacy();
     check_truncation_and_long_idle();
     check_rejected_names();
