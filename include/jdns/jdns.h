@@ -605,6 +605,7 @@ JDNS_EXPORT void jdns_shutdown(jdns_session_t *s);
  * @brief Set upstream resolvers for datagram-based unicast DNS.
  * @param s Initialized DNS session.
  * @param nslist Resolver addresses and ports to use for UDP unicast.
+ * Port 853 is reserved for TLS and causes rejection of the entire list.
  * @return 1 if the list was accepted or 0 if unavailable, including native
  * async unicast (which owns its resolver selection) or invalid session state.
  * @note For native async query transports, choose the endpoint on the

@@ -6,6 +6,7 @@
 
 #include <qjdns_tlstransport.h>
 #include <QTcpSocket>
+#include <QHostAddress>
 #include <QtCrypto>
 
 class QcaTlsDriver final : public QJDnsTlsDriver
@@ -19,23 +20,30 @@ public:
 
     void start(const QString &server, quint16 port, const QString &peerName, const QNetworkProxy &proxy) override
     {
-        if(!tls.setProtocolRange(QCA::TLS::TLS_v1_2, QCA::TLS::TLS_v1_3)) {
-            emit failed(QStringLiteral("QCA provider cannot enforce the requested TLS versions"));
+        if(!QHostAddress(peerName).isNull()) {
+            emit failed(QStringLiteral("Supply a DNS peer name for SNI"));
             return;
         }
         socket.setProxy(proxy);
         socket.setReadBufferSize(65536);
         connect(&socket, &QTcpSocket::connected, this, [this, peerName]() { tls.startClient(peerName); });
         connect(&socket, &QTcpSocket::readyRead, this, [this]() { tls.writeIncoming(socket.readAll()); });
-        connect(&socket, &QTcpSocket::errorOccurred, this, [this]() { emit failed(socket.errorString()); });
-        connect(&socket, &QTcpSocket::disconnected, this, [this]() { emit failed(QStringLiteral("TCP closed")); });
+        connect(&socket, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError error) {
+            // A final TLS record may still be in the provider's event queue.
+            // Let TLS closed/error or the request deadline handle remote EOF.
+            if(error != QAbstractSocket::RemoteHostClosedError)
+                emit failed(socket.errorString());
+        });
         connect(&tls, &QCA::TLS::readyReadOutgoing, this, [this]() {
             const auto data = tls.readOutgoing();
             if(socket.write(data) != data.size())
                 emit failed(QStringLiteral("TLS write failed"));
         });
-        connect(&tls, &QCA::TLS::handshaken, this, [this]() {
-            if(tls.peerIdentityResult() != QCA::TLS::Valid) {
+        connect(&tls, &QCA::TLS::handshaken, this, [this, peerName]() {
+            const auto chain = tls.peerCertificateChain();
+            if((tls.version() != QCA::TLS::TLS_v1_2 && tls.version() != QCA::TLS::TLS_v1_3)
+               || tls.peerIdentityResult() != QCA::TLS::Valid || chain.isEmpty()
+               || !matchesDnsName(peerName, chain.primary().subjectInfo().values(QCA::DNS))) {
                 emit failed(QStringLiteral("TLS peer verification failed"));
                 return;
             }

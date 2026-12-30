@@ -811,7 +811,7 @@ int QJDns::Private::cb_tcp_send(jdns_session_t *, void *app, int id, const jdns_
 {
     auto *self = static_cast<QJDns::Private *>(app);
     const auto destination = addr2qt(server);
-    if(self->shutting_down || self->tcpRetries.contains(id) || destination.isMulticast())
+    if(self->shutting_down || self->tcpRetries.contains(id) || port == 853 || destination.isMulticast())
         return 0;
 
     // The C resolver owns the deadline, endpoint and query ID. The socket
@@ -939,6 +939,8 @@ bool validResolverUrl(const QUrl &url)
         return false;
     if(url.scheme() == QLatin1String("https"))
         return true;
+    if(url.scheme() == QLatin1String("tcp") && url.port() == 853)
+        return false;
     if(url.scheme() == QLatin1String("tls") && url.port() == 53)
         return false;
     return (url.scheme() == QLatin1String("tcp") || url.scheme() == QLatin1String("tls"))

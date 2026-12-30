@@ -10,6 +10,9 @@
 
 #include <QAbstractSocket>
 #include <QHash>
+#include <QPointer>
+#include <QUrl>
+#include <memory>
 #ifndef QT_NO_SSL
 #include <QSslSocket>
 #endif
@@ -49,8 +52,26 @@ public:
         socket.setProxy(proxy);
         socket.setPeerVerifyMode(QSslSocket::VerifyPeer);
         socket.setProtocol(QSsl::TlsV1_2OrLater);
-        socket.setReadBufferSize(QJDnsWire::MaxMessageSize + 2);
-        connect(&socket, &QSslSocket::encrypted, this, &QJDnsTlsDriver::authenticated);
+        socket.setReadBufferSize(QJDnsWire::MaxStreamMessageSize + 2);
+        connect(&socket, &QSslSocket::encrypted, this, [this, peerName]() {
+            // Some backends also accept Common Name. Require the SAN type
+            // corresponding to the reference identity even on those backends.
+            const auto names = socket.peerCertificate().subjectAlternativeNames();
+            const QHostAddress ip(peerName);
+            bool match = false;
+            if(ip.isNull()) {
+                match = matchesDnsName(peerName, names.values(QSsl::DnsEntry));
+            } else {
+                const auto addresses = names.values(QSsl::IpAddressEntry);
+                for(const auto &address : addresses)
+                    match |= QHostAddress(address) == ip;
+            }
+            if(!match) {
+                emit failed(QStringLiteral("DNS-over-TLS certificate identity mismatch"));
+                return;
+            }
+            emit authenticated();
+        });
         connect(&socket, &QSslSocket::readyRead, this, [this]() { emit plaintext(socket.readAll()); });
         connectSocketError(&socket, this, [this]() { emit failed(socket.errorString()); });
         connect(&socket, &QSslSocket::disconnected, this, [this]() {
@@ -88,6 +109,26 @@ QJDnsTlsDriver *qtTlsDriver(QObject *parent)
 }
 }
 
+bool QJDnsTlsDriver::matchesDnsName(const QString &peerName, const QStringList &names)
+{
+    if(!QHostAddress(peerName).isNull())
+        return false;
+    QString host = QString::fromLatin1(QUrl::toAce(peerName));
+    if(host.endsWith(QLatin1Char('.')))
+        host.chop(1);
+    if(host.isEmpty() || host.contains(QLatin1Char('*')))
+        return false;
+    const int dot = host.indexOf(QLatin1Char('.'));
+    for(const QString &name : names) {
+        if(host.compare(name, Qt::CaseInsensitive) == 0)
+            return true;
+        if(dot > 0 && name.startsWith(QLatin1String("*.")) && name.indexOf(QLatin1Char('.'), 2) > 2
+           && host.mid(dot).compare(name.mid(1), Qt::CaseInsensitive) == 0)
+            return true;
+    }
+    return false;
+}
+
 class QJDnsTcpTransport::Private
 {
 public:
@@ -96,7 +137,7 @@ public:
     quint16 port = 0;
     QNetworkProxy proxy;
     QString peerName;
-    QJDnsTlsTransport::DriverFactory driverFactory;
+    std::shared_ptr<QJDnsTlsTransport::DriverFactory> driverFactory;
     QHash<int, QJDnsTcpStream *> requests;
 };
 
@@ -122,7 +163,7 @@ QJDnsTlsTransport::QJDnsTlsTransport(const QString &server, quint16 port, const 
     : QJDnsTcpTransport(server, port, proxy, parent)
 {
     d->peerName = peerName.isEmpty() ? server : peerName;
-    d->driverFactory = factory ? factory : qtTlsDriver;
+    d->driverFactory = std::make_shared<DriverFactory>(factory ? std::move(factory) : qtTlsDriver);
 }
 
 QJDnsTcpTransport::~QJDnsTcpTransport()
@@ -159,9 +200,15 @@ void QJDnsTcpTransport::cancelDns(int id)
 
 void QJDnsTcpTransport::finishDns(int id, const QByteArray &response, const QString &error)
 {
-    if(!d->requests.contains(id))
+    auto *stream = d->requests.value(id);
+    if(!stream)
         return;
-    cancelDns(id);
+    // A custom abort() may cancel this request or destroy the transport.
+    QPointer<QJDnsTcpTransport> guard(this);
+    stream->cancel();
+    if(!guard || d->requests.value(id) != stream)
+        return;
+    d->requests.remove(id);
     if(!error.isEmpty())
         d->core->failRequest(id, error);
     else
@@ -170,7 +217,7 @@ void QJDnsTcpTransport::finishDns(int id, const QByteArray &response, const QStr
 
 void QJDnsTcpTransport::submitDns(int id, const QByteArray &packet)
 {
-    if(d->server.isEmpty() || !d->port || (d->driverFactory && d->port == 53)) {
+    if(d->server.isEmpty() || !d->port || (d->driverFactory ? d->port == 53 : d->port == 853)) {
         d->core->failRequest(id, QStringLiteral("Invalid DNS stream endpoint"));
         return;
     }
@@ -186,26 +233,34 @@ void QJDnsTcpTransport::submitDns(int id, const QByteArray &packet)
         finishDns(id, response, error);
     });
     if(d->driverFactory) {
-        stream->startTls(d->driverFactory(stream), d->server, d->port, d->peerName,
-                         d->proxy, packet, QJDnsWire::MaxMessageSize);
+        // The application factory can spin an event loop or cancel the
+        // request. Keep its state alive and recheck ownership on return.
+        const auto factory = d->driverFactory;
+        QPointer<QJDnsTcpStream> guard(stream);
+        auto *driver = (*factory)(stream);
+        if(!guard || d->requests.value(id) != stream)
+            return;
+        stream->startTls(driver, d->server, d->port, d->peerName,
+                         d->proxy, packet, QJDnsWire::MaxStreamMessageSize);
     } else {
-        stream->start(d->server, d->port, packet, QJDnsWire::MaxMessageSize, {}, d->proxy);
+        stream->start(d->server, d->port, packet, QJDnsWire::MaxStreamMessageSize, {}, d->proxy);
     }
 }
 
 void QJDnsTcpStream::cancel()
 {
+    if(cancelled)
+        return;
     cancelled = true;
     disconnect(parent());
+    deleteLater();
     if(tls) {
         tls->disconnect(this);
         tls->abort();
-    }
-    if(socket) {
+    } else if(socket) {
         socket->disconnect(this);
         socket->abort();
     }
-    deleteLater();
 }
 
 void QJDnsTcpStream::startTls(QJDnsTlsDriver *driver, const QString &server, quint16 port,

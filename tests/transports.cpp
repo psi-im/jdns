@@ -6,6 +6,9 @@
 #include <qjdns.h>
 #include <qjdns_tcptransport.h>
 #include <qjdns_tlstransport.h>
+#ifdef JDNS_TEST_QCA_DRIVER
+#include "qca_tls_driver.h"
+#endif
 #ifndef QT_NO_SSL
 #include <QProcess>
 #include <QSslConfiguration>
@@ -167,7 +170,14 @@ public:
         proxy = policy;
     }
     void writePlain(const QByteArray &data) override { ++writes; query = data; }
-    void abort() override { stopped = true; }
+    std::function<void()> onAbort;
+    void abort() override
+    {
+        stopped = true;
+        const auto callback = onAbort;
+        if(callback)
+            callback();
+    }
 };
 
 #ifndef QT_NO_SSL
@@ -177,6 +187,7 @@ public:
     QSslCertificate cert;
     QSslKey key;
     QString error;
+    bool disconnected = false;
     QByteArray received;
 
     void incomingConnection(qintptr descriptor) override
@@ -195,8 +206,12 @@ public:
             QByteArray frame;
             put16(&frame, quint16(answer.size()));
             socket->write(frame + answer);
+            socket->disconnectFromHost();
         });
-        connect(socket, &QSslSocket::disconnected, this, [this, socket]() { error = socket->errorString(); });
+        connect(socket, &QSslSocket::disconnected, this, [this, socket]() {
+            error = socket->errorString();
+            disconnected = true;
+        });
         socket->startServerEncryption();
     }
 };
@@ -216,6 +231,7 @@ private slots:
         QTest::newRow("fragment") << QUrl("https://example.org/dns-query#ignored");
         QTest::newRow("tls-path") << QUrl("tls://example.org/path");
         QTest::newRow("tls-query") << QUrl("tls://example.org?query");
+        QTest::newRow("tcp-tls-port") << QUrl("tcp://example.org:853");
         QTest::newRow("tls-port") << QUrl("tls://example.org:53");
         QTest::newRow("tcp-path") << QUrl("tcp://example.org/ignored");
         QTest::newRow("tcp-query") << QUrl("tcp://example.org?ignored");
@@ -791,6 +807,16 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(failed, 5000);
     }
 
+    void tlsCertificateNames()
+    {
+        const QStringList names = { "one.invalid", "*.test.invalid" };
+        QVERIFY(QJDnsTlsDriver::matchesDnsName("ONE.invalid.", names));
+        QVERIFY(QJDnsTlsDriver::matchesDnsName("two.test.invalid", names));
+        QVERIFY(!QJDnsTlsDriver::matchesDnsName("test.invalid", names));
+        QVERIFY(!QJDnsTlsDriver::matchesDnsName("two.three.test.invalid", names));
+        QVERIFY(!QJDnsTlsDriver::matchesDnsName("127.0.0.1", { "127.0.0.1" }));
+    }
+
     void tlsDriverInjection()
     {
         std::unique_ptr<QJDns> url(QJDns::create(QUrl("tls://resolver.invalid")));
@@ -817,7 +843,11 @@ private slots:
         QCOMPARE(driver->writes, 1);
         QVERIFY(driver->query.size() > 14);
         QCOMPARE(int(get16(driver->query, 0)), int(driver->query.size() - 2));
-        const auto answer = srvAnswer(driver->query.mid(2));
+        auto answer = srvAnswer(driver->query.mid(2));
+        answer[11] = 1;
+        answer += QByteArray::fromHex("c00cff0000010000003c");
+        put16(&answer, 17000);
+        answer += QByteArray(17000, char(0));
         QByteArray frame;
         put16(&frame, quint16(answer.size()));
         frame += answer;
@@ -826,6 +856,70 @@ private slots:
         emit driver->plaintext(frame.mid(6));
         QVERIFY(driver->stopped);
         QTRY_VERIFY(success);
+    }
+
+    void tlsReuseBeforeDispatch()
+    {
+        for(int initialSize : { 11, 12 }) {
+            int calls = 0;
+            int failures = 0;
+            QPointer<FakeTls> driver;
+            QJDnsTlsTransport transport("resolver.invalid", 853, QNetworkProxy(QNetworkProxy::NoProxy), {},
+                [&](QObject *parent) {
+                    ++calls;
+                    return (driver = new FakeTls(parent)).data();
+                });
+            connect(&transport, &QJDnsQueryTransport::failed, this, [&]() { ++failures; });
+            transport.startRequest(1, QByteArray(initialSize, 'a'));
+            transport.cancelRequest(1);
+            transport.startRequest(1, QByteArray(12, 'b'));
+            QCoreApplication::processEvents();
+            QCOMPARE(failures, 0);
+            QCOMPARE(calls, 1);
+            QVERIFY(driver);
+            emit driver->authenticated();
+            QCOMPARE(driver->query.mid(2), QByteArray(12, 'b'));
+            transport.cancelRequest(1);
+            QVERIFY(driver->stopped);
+        }
+    }
+
+    void tlsCancelDuringFactory()
+    {
+        QPointer<FakeTls> driver;
+        std::unique_ptr<QJDnsTlsTransport> transport;
+        transport.reset(new QJDnsTlsTransport("resolver.invalid", 853, QNetworkProxy(QNetworkProxy::NoProxy), {},
+            [&](QObject *parent) {
+                driver = new FakeTls(parent);
+                transport->cancelRequest(1);
+                return driver.data();
+            }));
+        transport->startRequest(1, QByteArray(12, 0));
+        QCoreApplication::processEvents();
+        QVERIFY(driver);
+        QVERIFY(driver->server.isEmpty());
+        QTRY_VERIFY(!driver);
+    }
+
+    void tlsDestructionDuringAbort()
+    {
+        for(bool timeout : { false, true }) {
+            QPointer<FakeTls> driver;
+            QPointer<QJDnsTlsTransport> transport;
+            transport = new QJDnsTlsTransport("resolver.invalid", 853, QNetworkProxy(QNetworkProxy::NoProxy), {},
+                [&](QObject *parent) {
+                    driver = new FakeTls(parent);
+                    driver->onAbort = [&]() { delete transport.data(); };
+                    return driver.data();
+                });
+            transport->setTimeout(200);
+            transport->startRequest(1, QByteArray(12, 0));
+            QTRY_VERIFY(driver);
+            if(!timeout)
+                emit driver->failed("connection closed");
+            QTRY_VERIFY(!transport);
+            QVERIFY(!driver);
+        }
     }
 
     void tlsHandshakeFailures()
@@ -868,7 +962,15 @@ private slots:
     void tlsLoopback()
     {
         if(!QSslSocket::supportsSsl() || QStandardPaths::findExecutable("openssl").isEmpty())
+        {
+            if(qEnvironmentVariableIsSet("JDNS_REQUIRE_TLS_TEST"))
+                QFAIL("CI requires a Qt TLS backend and the openssl command");
             QSKIP("Requires a Qt TLS backend and the openssl command");
+        }
+#ifdef JDNS_TEST_QCA_DRIVER
+        QCA::Initializer init;
+        QVERIFY(QCA::isSupported("tls"));
+#endif
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const auto certPath = dir.filePath("cert.pem");
@@ -876,7 +978,7 @@ private slots:
         // An explicit config also works with LibreSSL and avoids host defaults.
         QFile configFile(dir.filePath("openssl.cnf"));
         QVERIFY(configFile.open(QIODevice::WriteOnly));
-        configFile.write("[req]\nprompt=no\ndistinguished_name=dn\n[dn]\nCN=resolver.invalid\n"
+        configFile.write("[req]\nprompt=no\ndistinguished_name=dn\n[dn]\nCN=wrong.invalid\n"
                          "[root]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
                          "[server]\nbasicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:resolver.invalid\n"
                          "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n");
@@ -922,11 +1024,24 @@ private slots:
             server.cert = certs.first();
             server.key = key;
             QVERIFY(server.listen(QHostAddress::LocalHost));
+            QJDnsTlsTransport::DriverFactory factory;
+#ifdef JDNS_TEST_QCA_DRIVER
+            factory = [&](QObject *parent) {
+                QCA::CertificateCollection trust;
+                if(i > 0)
+                    trust.addCertificate(QCA::Certificate::fromDER(roots.first().toDer()));
+                return new QcaTlsDriver(parent, trust);
+            };
+#endif
             auto *transport = new QJDnsTlsTransport("127.0.0.1", server.serverPort(),
-                QNetworkProxy(QNetworkProxy::NoProxy), i == 1 ? "wrong.invalid" : "resolver.invalid");
+                QNetworkProxy(QNetworkProxy::NoProxy), i == 1 ? "wrong.invalid" : "resolver.invalid", factory);
             QString diagnostic;
+            bool networkError = false;
             connect(transport, &QJDnsQueryTransport::failed, this,
-                    [&](int, const QString &error) { diagnostic = error; });
+                    [&](int, const QString &error, QJDnsQueryTransport::Failure kind) {
+                diagnostic = error;
+                networkError = kind == QJDnsQueryTransport::NetworkError;
+            });
             transport->setTimeout(5000);
             std::unique_ptr<QJDns> dns(QJDns::create(transport));
             QVERIFY(dns);
@@ -940,6 +1055,8 @@ private slots:
             QVERIFY2(success == (i == 2), qPrintable(QString("Case %1, client %2, server %3")
                                                      .arg(i).arg(diagnostic, server.error)));
             QCOMPARE(failure, i != 2);
+            QCOMPARE(networkError, i != 2);
+            QTRY_VERIFY_WITH_TIMEOUT(server.disconnected, 2000);
             QCOMPARE(server.received.isEmpty(), i != 2);
         }
     }

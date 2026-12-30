@@ -34,7 +34,7 @@ PUBLIC = {
         "queryRequested", "requestCancelled",
     ],
     "include/jdns/qjdns_tlstransport.h": [
-        "QJDnsTlsTransport", "start", "writePlain", "abort", "authenticated", "plaintext", "failed",
+        "QJDnsTlsTransport", "start", "writePlain", "abort", "matchesDnsName", "authenticated", "plaintext", "failed",
     ],
     "include/jdns/qjdns_tcptransport.h": [
         "QJDnsTcpTransport", "~QJDnsTcpTransport", "setTimeout",

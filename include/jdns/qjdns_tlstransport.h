@@ -4,6 +4,7 @@
 
 #include "qjdns_tcptransport.h"
 #include <functional>
+#include <QStringList>
 
 /**
  * One asynchronous, authenticated TLS connection, owned by the transport.
@@ -34,6 +35,14 @@ public:
 
     /** @brief Stop all I/O immediately, including during the handshake. */
     virtual void abort() = 0;
+
+    /**
+     * @brief Check DNS subject alternative names after chain validation.
+     * @param peerName Expected DNS identity, never an IP literal.
+     * @param names Certificate dNSName entries only, excluding Common Name.
+     * @return True for an exact match or a single-label wildcard match.
+     */
+    static bool matchesDnsName(const QString &peerName, const QStringList &names);
 
 signals:
     /** @brief The connection is ready for application data. Emit once. */

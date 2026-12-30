@@ -8,7 +8,7 @@ RFC 8765 (https://www.rfc-editor.org/rfc/rfc8765) adds long-lived
 TLS/TCP (RFC 7858), with server discovery, keepalives, subscription
 acknowledgement and asynchronous update delivery.
 
-Today JDNS implements one-shot unicast lookups and RFC 6762-style multicast
+Today JDNS implements one-shot unicast lookups (including DoT) and RFC 6762-style multicast
 subscriptions/publications. It does **not** implement DSO or RFC 8765.
 Merely extracting the multicast source file does not claim compliance.
 
@@ -61,8 +61,10 @@ clear error reporting. Do not create idle subscriptions just to warm caches.
 A push notification is **not always a snapshot**. Model typed changes
 (add/replace record, delete a record, delete the entire RRset, delete all
 RRsets for a name/class) separately from full one-shot DNS responses.
-RFC 8765 distinguishes ordinary TTL-zero deletes from the special
-TTL=0xFFFFFFFE with RDLEN=0 and wildcard TYPE/CLASS deletes.
+RFC 8765 section 6.3 treats TTL zero as an addition retained until
+cancellation. TTL 0xFFFFFFFF deletes a specific record, even when RDATA
+is empty. TTL 0xFFFFFFFE requires empty RDATA and deletes an RRset or
+a wider group according to TYPE and CLASS. Ignore other high-bit TTLs.
 Applying those updates directly through the current CNAME/TTL cache as if
 they were regular DNS replies would produce incorrect results.
 
@@ -90,7 +92,10 @@ TCP, untrusted TLS, or multicast upon Push subscription failure.
 The unicast resolver may resolve discovery SRVs and parse RRsets.
 A future `jdns_push.c` owns subscriptions, DSO session state, keepalives,
 server acknowledgements, reconnection and update decoding.
-A future session-oriented Qt interface owns a persistent TLS connection.
+A session-oriented Qt interface can reuse QJDnsTlsDriver and its factory
+for a persistent connection. It must keep the driver alive across messages
+and decode every frame, including multiple frames in one read. The current
+QJDnsTcpStream stops after the first response.
 The mDNS module continues to handle link-local multicast and publication,
 with no knowledge of DSO or remote unicast Push servers.
 
@@ -100,7 +105,7 @@ with no knowledge of DSO or remote unicast Push servers.
   and length/buffer boundaries.
 - SUBSCRIBE accept/reject (including DSOTYPENI), duplicate subscriptions,
   multi-consumer coalescing, UNSUBSCRIBE race with in-flight push.
-- Record adds, TTL-zero individual delete, RRset delete,
+- Record adds including TTL zero, individual delete, RRset delete,
   name/class delete, CNAME changes and cache invalidation.
 - Keepalive, inactivity, update ordering, reconnect/resubscribe, failover,
   cancellation and late messages.

@@ -275,7 +275,7 @@ public:
      * @param list DNS servers that ordinary JDNS unicast packets may target.
      * @return true when the list was accepted. Returns false for native
      * query transports, where resolvers are configured on the transport, or
-     * when called before initialization.
+     * when called before initialization or given a server on TLS port 853.
      */
     bool setNameServers(const QList<NameServer> &list);
 

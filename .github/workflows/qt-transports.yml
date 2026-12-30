@@ -9,6 +9,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  tls-sanitizers:
+    name: Qt TLS lifecycle under ASan and UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build qtbase5-dev openssl
+      - name: Build transport tests
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DBUILD_SHARED_LIBS=OFF -DJDNS_BUILD_TESTS=ON -DBUILD_JDNS_TOOL=OFF \
+            -DBUILD_QJDNS=ON -DJDNS_QT_MAJOR_VERSION=5
+          cmake --build build --parallel 3 --target qjdns-transport-test
+      - name: Exercise TLS cancellation, teardown and certificate validation
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          JDNS_REQUIRE_TLS_TEST: 1
+        run: |
+          build/bin/qjdns-transport-test tlsDriverInjection tlsReuseBeforeDispatch \
+            tlsCancelDuringFactory tlsDestructionDuringAbort tlsHandshakeFailures \
+            tlsCertificateNames tlsLoopback
+
   iris:
     name: Iris DNS and link-local integration
     runs-on: ubuntu-24.04
@@ -62,7 +90,7 @@ jobs:
       - name: Install Qt
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build ${{ matrix.qt_package }}
+          sudo apt-get install -y --no-install-recommends cmake ninja-build openssl ${{ matrix.qt_package }}
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
@@ -76,6 +104,8 @@ jobs:
       - name: Build
         run: cmake --build build --parallel 3
       - name: Test
+        env:
+          JDNS_REQUIRE_TLS_TEST: 1
         run: ctest --test-dir build --output-on-failure
       - name: Compile README example against the installed package
         run: |
@@ -86,6 +116,29 @@ jobs:
             -DQT_DEFAULT_MAJOR_VERSION=${{ matrix.qt }}
           cmake --build readme-example/build --parallel 3
           python3 tests/check_installed_package.py stage ${{ matrix.qt }}
+
+      - name: Check out released QCA for the standalone example
+        if: matrix.qt == 5
+        uses: actions/checkout@v4
+        with:
+          repository: psi-im/qca
+          ref: v3.5.3
+          path: qca-source
+          persist-credentials: false
+      - name: Test the example against installed JDNS and QCA
+        if: matrix.qt == 5
+        env:
+          JDNS_REQUIRE_TLS_TEST: 1
+        run: |
+          cmake -S qca-source -B qca-build -G Ninja -DQCA_VERSION=3.5.3 \
+            -DBUILD_WITH_QT6=OFF -DBUILD_TESTS=OFF -DBUILD_TOOLS=OFF -DBUILD_PLUGINS=ossl \
+            -DCMAKE_INSTALL_PREFIX="$PWD/stage" -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build qca-build --parallel 3
+          cmake --install qca-build
+          cmake -S examples -B example-build -G Ninja -DCMAKE_PREFIX_PATH="$PWD/stage"
+          cmake --build example-build
+          QCA_PLUGIN_PATH="$PWD/stage/lib/qca3-qt5" LD_LIBRARY_PATH="$PWD/stage/lib" \
+            example-build/dot-qca-test tlsLoopback
 
   windows:
     name: Windows / Qt ${{ matrix.qt }}

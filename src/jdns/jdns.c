@@ -1287,6 +1287,12 @@ int jdns_set_nameservers(jdns_session_t *s, const jdns_nameserverlist_t *nslist)
     if(!s || !s->initialized || s->shutdown || s->mode != 0 || s->async_unicast || !nslist)
         return 0;
 
+    /* RFC 7858 reserves port 853 for encrypted DNS. Validate the entire
+       list before changing any pending queries or existing servers. */
+    for(n = 0; n < nslist->count; ++n)
+        if(((jdns_nameserver_t *)nslist->item[n])->port == 853)
+            return 0;
+
     // removed?
     for(k = 0; k < s->name_servers->count; ++k)
     {
@@ -1756,7 +1762,7 @@ int jdns_async_complete(jdns_session_t *s, int request_id,
         jdns_async_fail(s, request_id, JDNS_STATUS_TIMEOUT);
         return 0;
     }
-    if(!data || size < 12 || size > (q->tcp_server ? JDNS_TCP_IN_MAX : JDNS_UNICAST_IN_MAX) ||
+    if(!data || size < 12 || size > JDNS_TCP_IN_MAX ||
        !jdns_packet_import_complete(&packet, data, size))
     {
         jdns_async_fail(s, request_id, JDNS_STATUS_ERROR);
