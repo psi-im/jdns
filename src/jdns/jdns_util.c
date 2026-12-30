@@ -25,6 +25,12 @@
 
 #include "jdns_packet.h"
 
+#ifdef JDNS_OS_WIN
+# include <ws2tcpip.h>
+#else
+# include <arpa/inet.h>
+#endif
+
 //----------------------------------------------------------------------------
 // misc
 //----------------------------------------------------------------------------
@@ -515,160 +521,23 @@ void jdns_address_set_ipv6(jdns_address_t *a, const unsigned char *ipv6)
 
 int jdns_address_set_cstr(jdns_address_t *a, const char *str)
 {
-    size_t slen = strlen(str);
+    struct in_addr v4;
+    struct in6_addr v6;
 
-    // ipv6
-    if(strchr(str, ':'))
-    {
-        jdns_string_t *in;
-        jdns_stringlist_t *list;
-        unsigned char ipv6[16];
-        int n, at, count, fill;
-
-        in = jdns_string_new();
-        jdns_string_set_cstr(in, str);
-        list = jdns_string_split(in, ':');
-        jdns_string_delete(in);
-
-        // a confusing outputting-backwards parser adapted from qt
-
-        count = list->count;
-
-        if(count < 3 || count > 8)
-            goto error;
-
-        at = 16;
-        fill = 9 - count;
-        for(n = count - 1; n >= 0; --n)
-        {
-            if(at <= 0)
-                goto error;
-
-            if(list->item[n]->size == 0)
-            {
-                if(n == count - 1)
-                {
-                    if(list->item[n - 1]->size != 0)
-                        goto error;
-                    ipv6[--at] = 0;
-                    ipv6[--at] = 0;
-                }
-                else if(n == 0)
-                {
-                    if(list->item[n + 1]->size != 0)
-                        goto error;
-                    ipv6[--at] = 0;
-                    ipv6[--at] = 0;
-                }
-                else
-                {
-                    int i;
-                    for(i = 0; i < fill; ++i)
-                    {
-                        if(at <= 0)
-                            goto error;
-                        ipv6[--at] = 0;
-                        ipv6[--at] = 0;
-                    }
-                }
-            }
-            else
-            {
-                if(jdns_string_indexOf(list->item[n], '.', 0) == -1)
-                {
-                    int x;
-                    x = strtol((const char *)list->item[n]->data, NULL, 16);
-                    if(x < 0 || x > 0xffff)
-                        goto error;
-                    ipv6[--at] = x & 0xff;
-                    ipv6[--at] = (x >> 8) & 0xff;
-                }
-                else
-                {
-                    jdns_address_t *v4;
-
-                    if(n != count - 1)
-                        goto error;
-
-                    v4 = jdns_address_new();
-                    if(!jdns_address_set_cstr(v4, (char *)list->item[n]->data))
-                    {
-                        jdns_address_delete(v4);
-                        goto error;
-                    }
-
-                    ipv6[--at] = (unsigned char)(v4->addr.v4 & 0xff);
-                    ipv6[--at] = (unsigned char)((v4->addr.v4 >> 8) & 0xff);
-                    ipv6[--at] = (unsigned char)((v4->addr.v4 >> 16) & 0xff);
-                    ipv6[--at] = (unsigned char)((v4->addr.v4 >> 24) & 0xff);
-                    jdns_address_delete(v4);
-                    --fill;
-                }
-            }
-        }
-        jdns_stringlist_delete(list);
-
-        jdns_address_set_ipv6(a, ipv6);
-        return 1;
-
-error:
-        jdns_stringlist_delete(list);
+    if(!a || !str)
         return 0;
-    }
-    else if(strchr(str, '.'))
+    // Parse into temporaries so failure leaves the original address intact.
+    if(inet_pton(AF_INET, str, &v4) == 1)
     {
-        unsigned char b[4];
-        unsigned long int ipv4;
-        int at;
-        const char *p, *p2;
-
-        p = str;
-        at = 0;
-        while(1)
-        {
-            int x;
-            char *part;
-            size_t len;
-
-            p2 = strchr(p, '.');
-            if(!p2)
-                p2 = str + slen;
-            len = p2 - p;
-
-            // convert the section into a byte
-            part = (char *)jdns_alloc(len + 1);
-            memcpy(part, p, len);
-            part[len] = 0;
-            x = strtol(part, NULL, 10);
-            jdns_free(part);
-            if(x < 0 || x > 0xff)
-                break;
-            b[at++] = (unsigned char)x;
-
-            // done?
-            if(p2 >= str + slen)
-                break;
-
-            // skip over the separator
-            p = p2 + 1;
-        }
-        if(at != 4)
-            return 0;
-
-        ipv4 = 0;
-        ipv4 += b[0];
-        ipv4 <<= 8;
-        ipv4 += b[1];
-        ipv4 <<= 8;
-        ipv4 += b[2];
-        ipv4 <<= 8;
-        ipv4 += b[3];
-
-        jdns_address_set_ipv4(a, ipv4);
+        jdns_address_set_ipv4(a, ntohl(v4.s_addr));
         return 1;
     }
-    else
-        return 0;
+    if(inet_pton(AF_INET6, str, &v6) == 1)
+    {
+        jdns_address_set_ipv6(a, v6.s6_addr);
+        return 1;
+    }
+    return 0;
 }
 
 int jdns_address_cmp(const jdns_address_t *a, const jdns_address_t *b)

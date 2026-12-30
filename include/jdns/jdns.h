@@ -127,7 +127,8 @@ JDNS_EXPORT void jdns_address_set_ipv4(jdns_address_t *a, unsigned long int ipv4
 JDNS_EXPORT void jdns_address_set_ipv6(jdns_address_t *a, const unsigned char *ipv6);
 
 /**
- * @return 1 if string was ok, else 0.  Note: IPv4 addresses only!
+ * @brief Parse a numeric IPv4 or IPv6 address without a scope identifier.
+ * @return 1 on success, or 0 leaving the address unchanged on failure.
  */
 JDNS_EXPORT int jdns_address_set_cstr(jdns_address_t *a, const char *str);
 
