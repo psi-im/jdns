@@ -775,7 +775,7 @@ int jdns_step_multicast(jdns_session_t *s, int now)
             _debug_line(s, "RECV %s:%d (size=%d)", addr->c_str, port, bufsize);
             _print_hexdump(s, buf, bufsize);
 
-            if(!jdns_packet_import(&packet, buf, bufsize))
+            if(!jdns_packet_import_complete(&packet, buf, bufsize))
             {
                 _debug_line(s, "error parsing packet / too large");
 

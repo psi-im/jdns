@@ -301,6 +301,13 @@ static void received_ptr_and_goodbye(void)
     jdns_event_t *e;
     assert(q >= 0);
     pump(s, &f, 3);
+    /* A complete first RR must not leak into the cache when another
+       declared record is missing. A subsequent complete reply still works. */
+    f.received_length = make_ptr_response(f.received, 120);
+    f.received[7] = 2;
+    jdns_set_handle_readable(s, 7);
+    pump(s, &f, 1);
+    assert(next_event(s) == NULL);
     f.received_length = make_ptr_response(f.received, 120);
     jdns_set_handle_readable(s, 7);
     pump(s, &f, 1);

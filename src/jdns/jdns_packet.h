@@ -37,9 +37,10 @@
 //   3) call jdns_packet_export() to populate the raw data of the packet
 //
 // reading packets:
-//   1) call jdns_packet_new()
-//   2) call jdns_packet_import() with the raw data
-//   3) the jdns_packet_t structure is now populated
+//   1) pass an output pointer to jdns_packet_import_complete()
+//   2) on success, release the returned packet with jdns_packet_delete()
+// Use jdns_packet_import() only for partial inspection. Check fully_parsed
+// before using the declared section counts. Typed RDATA is decoded separately.
 //
 // IMPORTANT: all names must be valid. that is, ending in a dot character
 
@@ -113,6 +114,7 @@ jdns_packet_t *jdns_packet_new(void);
 jdns_packet_t *jdns_packet_copy(const jdns_packet_t *a);
 void jdns_packet_delete(jdns_packet_t *a);
 int jdns_packet_import(jdns_packet_t **a, const unsigned char *data, int size); // 0 on fail
+int jdns_packet_import_complete(jdns_packet_t **a, const unsigned char *data, int size);
 int jdns_packet_export(jdns_packet_t *a, int maxsize); // 0 on fail
 
 #endif

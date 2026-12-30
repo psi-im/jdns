@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.19)
 
+# Internal packet symbols are not part of the shared library API.
+if(NOT BUILD_SHARED_LIBS)
+    add_executable(jdns-packet-labels-test packet_labels.c)
+    target_include_directories(jdns-packet-labels-test PRIVATE ../src/jdns)
+    target_link_libraries(jdns-packet-labels-test PRIVATE JDns::JDns)
+    add_test(NAME jdns-packet-labels COMMAND jdns-packet-labels-test)
+endif()
+
 add_executable(jdns-native-async-test native_async.c)
 target_link_libraries(jdns-native-async-test PRIVATE JDns::JDns)
 add_test(NAME jdns-native-async COMMAND jdns-native-async-test)

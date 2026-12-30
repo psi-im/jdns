@@ -1620,7 +1620,7 @@ int jdns_async_complete(jdns_session_t *s, int request_id,
     if(!q)
         return 0;
     if(!data || size < 12 || size > JDNS_UNICAST_IN_MAX ||
-       !jdns_packet_import(&packet, data, size))
+       !jdns_packet_import_complete(&packet, data, size))
     {
         jdns_async_fail(s, request_id, JDNS_STATUS_ERROR);
         return 0;
@@ -1630,7 +1630,7 @@ int jdns_async_complete(jdns_session_t *s, int request_id,
        if its 16-bit transaction ID was accidentally reused by the backend. */
     question = packet->questions->count == 1
         ? (jdns_packet_question_t *)packet->questions->item[0] : 0;
-    if(!packet->opts.qr || packet->id != q->dns_id ||
+    if(!packet->opts.qr || packet->opts.opcode != 0 || packet->id != q->dns_id ||
        packet->qdcount != 1 || !question ||
        question->qclass != 1 || question->qtype != q->qtype ||
        !jdns_domain_cmp((const unsigned char *)question->qname->data, q->qname))
@@ -2348,7 +2348,7 @@ int _unicast_do_reads(jdns_session_t *s, int now)
         _debug_line(s, "RECV %s:%d (size=%d)", addr->c_str, port, bufsize);
         _print_hexdump(s, buf, bufsize);
 
-        if(!jdns_packet_import(&packet, buf, bufsize))
+        if(!jdns_packet_import_complete(&packet, buf, bufsize))
         {
             _debug_line(s, "error parsing packet / too large");
 
