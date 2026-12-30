@@ -37,7 +37,11 @@ target_link_libraries(mdns_api PRIVATE QJDns::QJDns)
 ''')
         (root / 'main.cpp').write_text('''
 #include <qjdnsmulticast.h>
+#include <qjdnspush.h>
+#include <jdns_push.h>
 int main() {
+    jdns_push_delete(jdns_push_new());
+    QJDnsPush push("192.0.2.1", 853, QNetworkProxy(QNetworkProxy::NoProxy), "resolver.example");
     const auto name = QJDnsMulticast::serviceName(QStringLiteral("test.name@host"), "_presence._tcp");
     return QJDnsMulticast::instanceName(name, "_presence._tcp").isEmpty() ? 1 : 0;
 }

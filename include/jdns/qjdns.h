@@ -378,6 +378,7 @@ private:
     class Private;
     friend class Private;
     friend class QJDnsSharedPrivate;
+    friend class QJDnsPush;
     Private *d;
 };
 

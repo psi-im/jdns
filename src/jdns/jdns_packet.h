@@ -111,8 +111,11 @@ struct jdns_packet
 
     int raw_size;
     unsigned char *raw_data;
+    unsigned char *push_labels; /* Borrowed per-message map, PUSH decoding only. */
 };
 
+int jdns_packet_encode_name(const jdns_string_t *name, unsigned char *out);
+int jdns_packet_push_owner(const jdns_packet_t *packet, int *at, jdns_string_t **name);
 jdns_packet_t *jdns_packet_new(void);
 jdns_packet_t *jdns_packet_copy(const jdns_packet_t *a);
 void jdns_packet_delete(jdns_packet_t *a);

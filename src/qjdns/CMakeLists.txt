@@ -4,6 +4,7 @@ set(qjdns_MOC_HDRS
     "${JDNS_INCLUDEDIR}/qjdns.h"
     "${JDNS_INCLUDEDIR}/qjdnsshared.h"
     "${JDNS_INCLUDEDIR}/qjdnsmulticast.h"
+    "${JDNS_INCLUDEDIR}/qjdnspush.h"
     "${JDNS_INCLUDEDIR}/qjdns_querytransport.h"
     "${JDNS_INCLUDEDIR}/qjdns_externaltransport.h"
     "${JDNS_INCLUDEDIR}/qjdns_tlstransport.h"
@@ -22,6 +23,7 @@ set(qjdns_SRCS
     qjdns_externaltransport.cpp
     qjdnsshared.cpp
     qjdnsmulticast.cpp
+    qjdnspush.cpp
 )
 
 if(ANDROID)
@@ -32,6 +34,7 @@ set(qjdns_PUBLIC_HEADERS
     "${JDNS_INCLUDEDIR}/qjdns.h"
     "${JDNS_INCLUDEDIR}/qjdnsshared.h"
     "${JDNS_INCLUDEDIR}/qjdnsmulticast.h"
+    "${JDNS_INCLUDEDIR}/qjdnspush.h"
     "${JDNS_INCLUDEDIR}/qjdns_querytransport.h"
     "${JDNS_INCLUDEDIR}/qjdns_tcptransport.h"
     "${JDNS_INCLUDEDIR}/qjdns_httptransport.h"

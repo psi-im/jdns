@@ -134,7 +134,8 @@ static int getoffset(const unsigned char *str, int refsize, int *hopsleft)
     return x;
 }
 
-static int readlabel(const unsigned char *in, int insize, const unsigned char *ref, int refsize, int *_at, jdns_string_t **name)
+static int readlabel_checked(const unsigned char *in, int insize, const unsigned char *ref, int refsize,
+                             int *_at, jdns_string_t **name, unsigned char *known)
 {
     int at;
     // string format is one character smaller than dns format.  e.g.:
@@ -161,7 +162,7 @@ static int readlabel(const unsigned char *in, int insize, const unsigned char *r
     while(1)
     {
         // need a byte
-        if(label + 1 > last)
+        if(label >= last)
             goto error;
 
         // we make this a while loop instead of an 'if', in case
@@ -173,13 +174,18 @@ static int readlabel(const unsigned char *in, int insize, const unsigned char *r
             int offset;
 
             // need the next byte, too
-            if(label + 2 > last)
+            if(last - label < 2)
                 goto error;
 
             offset = getoffset(label, refsize, &hopsleft);
             if(offset == -1)
                 goto error;
 
+            // PUSH pointers must start at a previously decoded suffix.
+            if(known && (!known[offset] || ref + offset >= label))
+                goto error;
+            if(known)
+                known[label - ref] = 1;
             label = ref + offset;
             if(!hopped_yet)
             {
@@ -189,10 +195,12 @@ static int readlabel(const unsigned char *in, int insize, const unsigned char *r
             }
 
             // need a byte
-            if(label + 1 > last)
+            if(label >= last)
                 goto error;
         }
 
+        if(known)
+            known[label - ref] = 1;
         label_size = *label & 0x3f;
 
         // null label?  then we're done
@@ -204,7 +212,7 @@ static int readlabel(const unsigned char *in, int insize, const unsigned char *r
         }
 
         // enough source bytes? (length byte + length)
-        if(label + label_size + 1 > last)
+        if(last - label < label_size + 1)
             goto error;
 
         // Presentation escaping can be longer than the wire name. Keep
@@ -251,6 +259,18 @@ static int readlabel(const unsigned char *in, int insize, const unsigned char *r
 error:
     return 0;
 }
+
+static int readlabel(const unsigned char *in, int insize, const unsigned char *ref, int refsize,
+                     int *at, jdns_string_t **name)
+{
+    return readlabel_checked(in, insize, ref, refsize, at, name, NULL);
+}
+
+int jdns_packet_push_owner(const jdns_packet_t *p, int *at, jdns_string_t **name)
+{
+    return readlabel_checked(p->raw_data, p->raw_size, p->raw_data, p->raw_size, at, name, p->push_labels);
+}
+
 
 // this function compares labels in label format:
 //   [length] [value ...] [length] [value ...] [0]
@@ -401,7 +421,7 @@ int jdns_packet_name_isvalid(const unsigned char *name, size_t size)
 }
 
 // label points to a MAX_LABEL_LENGTH-byte buffer.
-static int name_to_label(const jdns_string_t *name, unsigned char *label)
+int jdns_packet_encode_name(const jdns_string_t *name, unsigned char *label)
 {
     return presentation_to_label(name->data, name->size, label);
 }
@@ -415,7 +435,7 @@ static int writelabel(const jdns_string_t *name, int at, int left, unsigned char
     unsigned char *ref;
     int refsize;
 
-    len = name_to_label(name, label);
+    len = jdns_packet_encode_name(name, label);
     if(len == -1)
         return 0;
 
@@ -616,7 +636,7 @@ void jdns_packet_resource_add_name(jdns_packet_resource_t *a, const jdns_string_
 
 int jdns_packet_resource_read_name(const jdns_packet_resource_t *a, const jdns_packet_t *p, int *at, jdns_string_t **name)
 {
-    return readlabel(a->rdata, a->rdlength, p->raw_data, p->raw_size, at, name);
+    return readlabel_checked(a->rdata, a->rdlength, p->raw_data, p->raw_size, at, name, p->push_labels);
 }
 
 //----------------------------------------------------------------------------
@@ -861,7 +881,7 @@ jdns_string_t *jdns_packet_resource_data(const jdns_packet_resource_t *r, const 
             int length;
             if(!jdns_packet_resource_read_name(r, packet, &at, &name))
                 goto error;
-            length = name_to_label(name, buf);
+            length = jdns_packet_encode_name(name, buf);
             jdns_string_delete(name);
             if(length < 0)
                 goto error;
@@ -959,6 +979,7 @@ jdns_packet_t *jdns_packet_new()
 
     a->raw_size = 0;
     a->raw_data = 0;
+    a->push_labels = NULL;
     return a;
 }
 

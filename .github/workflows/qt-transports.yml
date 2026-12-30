@@ -9,6 +9,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  push-interop:
+    name: DNS Push with CoreDNS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: kentzo/coredns-dso
+          ref: 00c2a9dd700744dd9f05cad52f952823cb3b462b
+          path: coredns-dso
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: coredns-dso/go.mod
+          cache-dependency-path: coredns-dso/go.sum
+      - name: Build CoreDNS with the upstream DSO plugin
+        run: |
+          mkdir coredns-dso/jdns-test
+          cp tests/coredns/main.go coredns-dso/jdns-test/
+          cd coredns-dso
+          go build -mod=mod -o ../coredns ./jdns-test
+      - name: Test authenticated notifications from a live hosts file
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build qt6-base-dev openssl dnsutils
+          cmake -S . -B build -G Ninja -DJDNS_BUILD_TESTS=ON -DJDNS_QT_MAJOR_VERSION=6 -DBUILD_JDNS_TOOL=OFF
+          cmake --build build --parallel 3 --target qjdns-coredns-test
+          bash tests/coredns/run.sh "$PWD/coredns" "$PWD/build/bin/qjdns-coredns-test"
+
   tls-sanitizers:
     name: Qt TLS lifecycle under ASan and UBSan
     runs-on: ubuntu-24.04
@@ -26,13 +60,14 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DBUILD_SHARED_LIBS=OFF -DJDNS_BUILD_TESTS=ON -DBUILD_JDNS_TOOL=OFF \
             -DBUILD_QJDNS=ON -DJDNS_QT_MAJOR_VERSION=5
-          cmake --build build --parallel 3 --target qjdns-transport-test
+          cmake --build build --parallel 3 --target qjdns-transport-test qjdns-push-test
       - name: Exercise TLS cancellation, teardown and certificate validation
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
           JDNS_REQUIRE_TLS_TEST: 1
         run: |
+          build/bin/qjdns-push-test
           build/bin/qjdns-transport-test tlsDriverInjection tlsReuseBeforeDispatch \
             tlsCancelDuringFactory tlsDestructionDuringAbort tlsHandshakeFailures \
             tlsCertificateNames tlsLoopback

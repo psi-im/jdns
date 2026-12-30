@@ -14,6 +14,7 @@ under the MIT license.
 | DNS resolution engine | DNS wire encoding/decoding, CNAME traversal, TTL caching/expiration and coalescing of identical concurrent queries. |
 | Multicast DNS | mDNS queries, ongoing discovery, record publication, updates and conflict handling using the bundled `mdnsd` engine. |
 | UDP | Built-in datagram transport for conventional DNS and mDNS. QJDns retries truncated ordinary unicast replies over TCP to the same endpoint. |
+| DNS Push | [Persistent unicast subscriptions](docs/rfc8765-readiness.md) over authenticated TLS, with a C session API and Qt client. |
 | DNS over TLS | `QJDnsTlsTransport` uses Qt Network by default or an application-provided TLS driver. |
 | DNS over TCP | `QJDnsTcpTransport` implements DNS-over-TCP framing (RFC 7766), with explicit Qt proxy configuration, including SOCKS5. |
 | DNS over HTTPS | `QJDnsHttpTransport` implements RFC 8484 using Qt Network. **HTTPS is required**; plain HTTP and redirects are rejected. Its `QNetworkAccessManager` may be supplied or internally owned. |
@@ -36,9 +37,8 @@ Managed resolvers and multicast queries never invoke the TCP retry hook.
 **Scope:** JDNS is a DNS/mDNS building block, not a complete DNS-SD/Bonjour
 service-discovery framework. The application handles service browsing policy,
 search-domain expansion and selection between unicast DNS and `.local` mDNS.
-**DNS Push Notifications (RFC 8765) are not implemented.** Their planned,
-separate, session-oriented design is discussed in
-[docs/rfc8765-readiness.md](docs/rfc8765-readiness.md).
+For long-lived unicast subscriptions see the
+[DNS Push client guide](docs/rfc8765-readiness.md).
 
 ## Install
 

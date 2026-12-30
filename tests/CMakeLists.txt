@@ -8,6 +8,10 @@ if(NOT BUILD_SHARED_LIBS)
     add_test(NAME jdns-packet-labels COMMAND jdns-packet-labels-test)
 endif()
 
+add_executable(jdns-push-test push.c)
+target_link_libraries(jdns-push-test PRIVATE JDns::JDns)
+add_test(NAME jdns-push COMMAND jdns-push-test)
+
 add_executable(jdns-datagram-test unicast_datagram.c)
 target_link_libraries(jdns-datagram-test PRIVATE JDns::JDns)
 add_test(NAME jdns-datagram COMMAND jdns-datagram-test)
@@ -32,6 +36,17 @@ target_link_libraries(qjdns-transport-test PRIVATE
 )
 add_test(NAME qjdns-transports COMMAND qjdns-transport-test)
 set_tests_properties(qjdns-transports PROPERTIES TIMEOUT 30)
+
+if(UNIX AND NOT ANDROID)
+    add_executable(qjdns-coredns-test EXCLUDE_FROM_ALL coredns/client.cpp)
+    target_link_libraries(qjdns-coredns-test PRIVATE QJDns::QJDns Qt${JDNS_QT_MAJOR_VERSION}::Network)
+endif()
+
+add_executable(qjdns-push-test push.cpp)
+set_target_properties(qjdns-push-test PROPERTIES AUTOMOC ON)
+target_link_libraries(qjdns-push-test PRIVATE QJDns::QJDns Qt${JDNS_QT_MAJOR_VERSION}::Test)
+add_test(NAME qjdns-push COMMAND qjdns-push-test)
+set_tests_properties(qjdns-push PROPERTIES TIMEOUT 45)
 
 add_executable(qjdns-multicast-test multicast.cpp)
 set_target_properties(qjdns-multicast-test PROPERTIES AUTOMOC ON)
