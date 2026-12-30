@@ -30,9 +30,11 @@ function(jdns_detect_version output)
                             --match "v[0-9]*.[0-9]*.[0-9]*" --exclude "*[!v0-9.]*"
                     WORKING_DIRECTORY "${root}"
                     OUTPUT_VARIABLE version OUTPUT_STRIP_TRAILING_WHITESPACE
-                    RESULT_VARIABLE result ERROR_QUIET)
+                    RESULT_VARIABLE result ERROR_VARIABLE git_error)
                 if(result EQUAL 0)
                     set(source Git)
+                else()
+                    message(STATUS "JDNS git describe failed: ${git_error}")
                 endif()
             endif()
         endif()
