@@ -122,13 +122,13 @@ the resolver endpoint's hostname locally unless its proxy handles that lookup.
 ### DNS over TLS and driver injection
 
 `tls://host[:port]` selects authenticated DNS over TLS (RFC 7858). The default
-port is 853. Port 53 is rejected. The Qt Network driver requires TLS 1.2 or
+port is 853. Port 53 is rejected for TLS and port 853 for plaintext DNS. The Qt Network driver requires TLS 1.2 or
 later and verifies the certificate chain and the resolver identity. Each query
 opens a new connection. A missing driver, handshake failure or timeout ends
 the request without retrying over plaintext.
 
 To avoid a bootstrap lookup, pass an IP destination and a separate certificate
-name. Omit the factory for Qt Network. The [QCA 3.5 example](examples/qca_tls_driver.h)
+name. Omit the factory for Qt Network. The [QCA 3.5.3 example](examples/qca_tls_driver.h)
 belongs in the application, which links QCA and keeps a `QCA::Initializer`
 alive for the lifetime of its resolvers. JDNS has no QCA build or runtime
 dependency.
@@ -151,6 +151,9 @@ QJDns *createResolver(QObject *parent)
 ```
 
 Replace the example address and name with the resolver's actual endpoint.
+The QCA example requires a DNS peer name. It checks the negotiated TLS
+version and certificate DNS subject alternative names before sending DNS data.
+The Qt driver also accepts an IP identity with a matching IP subject alternative name.
 Each factory call must create a new driver on the caller's thread with the
 supplied parent. The driver enforces proxy and authentication policy, emits
 `authenticated()` after verification and delivers decrypted fragments via

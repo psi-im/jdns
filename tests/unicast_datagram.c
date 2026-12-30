@@ -129,6 +129,8 @@ static void configure(jdns_session_t *s, int first, int second)
         jdns_nameserverlist_append(list, addr, 5353);
     }
     assert(jdns_set_nameservers(s, list));
+    jdns_nameserverlist_append(list, addr, 853);
+    assert(!jdns_set_nameservers(s, list));
     jdns_address_delete(addr);
     jdns_nameserverlist_delete(list);
 }
