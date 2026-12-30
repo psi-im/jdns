@@ -1,7 +1,7 @@
 # Initial Fedora update candidate. Keep the existing Qt 5 subpackages while
 # introducing Qt 6. Coordinate the SONAME transition with the maintainer.
 Name:           jdns
-Version:        3.1.4
+Version:        3.2.0
 Release:        1%{?dist}
 Summary:        Asynchronous DNS and multicast DNS library
 License:        MIT
@@ -160,5 +160,8 @@ ctest --test-dir build-qt5 --output-on-failure --timeout 120
 %{_libdir}/pkgconfig/qjdns-qt6.pc
 
 %changelog
+* Thu Dec 31 2026 JDNS maintainers <rion4ik@gmail.com> - 3.2.0-1
+- Add DNS Push and DNS over TLS, improve DNS and multicast resolution.
+
 * Sat Dec 12 2026 JDNS maintainers <rion4ik@gmail.com> - 3.1.4-1
 - Prepare the ABI 3 update and Qt 6 packages.
