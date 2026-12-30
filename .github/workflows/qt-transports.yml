@@ -18,6 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -48,6 +49,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install Qt and tools
         run: |
           sudo apt-get update
@@ -80,6 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           path: jdns
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -122,6 +126,8 @@ jobs:
             qt_package: qt6-base-dev
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install Qt
         run: |
           sudo apt-get update
@@ -195,6 +201,8 @@ jobs:
             arch: win64_msvc2019_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -229,6 +237,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: jurplel/install-qt-action@v4
         with:
           version: '6.12.1'

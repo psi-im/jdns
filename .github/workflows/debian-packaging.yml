@@ -56,6 +56,20 @@ jobs:
           cmake -S consumer -B consumer-build -G Ninja
           cmake --build consumer-build
           ./consumer-build/consumer
+      - name: Verify PPA version propagation before a release exists
+        if: github.event_name == 'pull_request'
+        run: |
+          testdir=$(mktemp -d)
+          git clone -q --no-tags . "$testdir/repo"
+          cd "$testdir/repo"
+          git tag v3.99.42
+          debian/prepare-source v3.99.42 ${{ matrix.series }} '1~ppa1' "$testdir/out"
+          dpkg-source -x "$testdir/out/libjdns_3.99.42-1~ppa1.dsc" "$testdir/source"
+          cd "$testdir/source"
+          test "$(dpkg-parsechangelog -S Version)" = '3.99.42-1~ppa1'
+          test "$(cmake -P cmake/modules/JDnsVersion.cmake)" = 3.99.42
+          debian/rules override_dh_auto_configure
+          test "$(cat obj-*/jdns-version.txt)" = 3.99.42
       - name: Verify source package
         run: |
           debian/prepare-source "$(git describe --tags --abbrev=0 --match 'v[0-9]*')" ${{ matrix.series }} 1 source-debs

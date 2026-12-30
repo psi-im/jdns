@@ -46,3 +46,6 @@ cmake_uninstall.cmake
 
 # KDE Dolphin
 .directory
+
+# Generated version for source exports
+/.version

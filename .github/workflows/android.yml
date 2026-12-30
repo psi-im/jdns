@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install build dependencies
         shell: bash
@@ -146,6 +148,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up shared Android build environment
         uses: Ri0n/ci-toolkit/actions/setup-android@a43e14c3febeda4de0c9a9abb78e1ca54f415e72

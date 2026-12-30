@@ -29,6 +29,8 @@ jobs:
             shared: 'ON'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install build tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang
@@ -67,6 +69,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check JDNS version sources and Git archives
+        run: python3 tests/check_version.py
       - name: Validate public DNS API Doxygen
         run: python3 tests/check_public_api_docs.py
       - name: Verify GNUInstallDirs and legacy lib suffix compatibility
