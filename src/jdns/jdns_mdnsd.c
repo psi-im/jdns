@@ -204,29 +204,6 @@ mdnsdr _r_next(mdnsd d, mdnsdr r, char *host, int type)
     return 0;
 }
 
-/*
-int _rr_len(mdnsda rr)
-{
-    int len = 12; // name is always compressed (dup of earlier), plus normal stuff
-    if(rr->rdata) len += rr->rdlen;
-    if(rr->rdname) len += strlen((char *)rr->rdname); // worst case
-    if(rr->ip) len += 4;
-    if(rr->type == QTYPE_PTR) len += 6; // srv record stuff
-    return len;
-}
-*/
-
-/*
-int _a_match(struct resource *r, mdnsda a)
-{ // compares new rdata with known a, painfully
-    if(strcmp((char *)r->name,(char *)a->name) || r->type != a->type) return 0;
-    if(r->type == QTYPE_SRV && !strcmp((char *)r->known.srv.name,(char *)a->rdname) && a->srv.port == r->known.srv.port && a->srv.weight == r->known.srv.weight && a->srv.priority == r->known.srv.priority) return 1;
-    if((r->type == QTYPE_PTR || r->type == QTYPE_NS || r->type == QTYPE_CNAME) && !strcmp((char *)a->rdname,(char *)r->known.ns.name)) return 1;
-    if(r->rdlength == a->rdlen && !memcmp(r->rdata,a->rdata,r->rdlength)) return 1;
-    return 0;
-}
-*/
-
 int _a_match(const jdns_rr_t *r, mdnsda a)
 {
     if(r->type != a->type || !jdns_domain_cmp(r->owner, a->name))
@@ -1191,7 +1168,7 @@ end:
     return ret;
 }
 
-struct mytimeval *mdnsd_sleep(mdnsd d)
+struct mytimeval *mdnsd_sleep(mdnsd d, int writable)
 {
     struct query *q;
     uint64_t now, wake, delay;
@@ -1200,12 +1177,17 @@ struct mytimeval *mdnsd_sleep(mdnsd d)
     mdnsd_expire(d);
     now = _tv_ms(d->now);
     wake = earlier(now + MAX_SLEEP_MS, d->next_expiry);
-    if(d->uanswers || d->a_now || d->known) wake = now;
-    if(d->a_pause) wake = earlier(wake, _tv_ms(d->pause));
-    if(d->probing) wake = earlier(wake, _tv_ms(d->probe));
-    if(d->a_publish) wake = earlier(wake, _tv_ms(d->publish));
-    for(q = d->qlist; q; q = q->list)
-        wake = earlier(wake, _q_deadline(d, q));
+    // A writable notification resumes the sender. While blocked, only
+    // cache expiry can make progress without I/O.
+    if(writable)
+    {
+        if(d->uanswers || d->a_now || d->known) wake = now;
+        if(d->a_pause) wake = earlier(wake, _tv_ms(d->pause));
+        if(d->probing) wake = earlier(wake, _tv_ms(d->probe));
+        if(d->a_publish) wake = earlier(wake, _tv_ms(d->publish));
+        for(q = d->qlist; q; q = q->list)
+            wake = earlier(wake, _q_deadline(d, q));
+    }
 
     delay = wake > now ? wake - now : 0;
     d->sleep.tv_sec = delay / 1000;

@@ -338,8 +338,56 @@ static void invalid_publication_data(void)
     jdns_session_delete(s);
 }
 
+static void blocked_reply(int cancel)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_rr_t *rr = new_ptr_record();
+    int before, id = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_SUCCESS);
+    pump(s, &f, 32);
+    before = f.sends;
+    f.source_port = 53000;
+    f.fail_writes = 1;
+    make_question(&f, JDNS_RTYPE_PTR, 1);
+    jdns_set_handle_readable(s, 7);
+    jdns_step(s);
+    jdns_step(s);
+    assert(f.sends == before && f.fail_writes == 0);
+    // The next response cannot be sent until the socket is writable.
+    if(cancel)
+        jdns_cancel_publish(s, id);
+    jdns_step(s);
+    assert(f.sends == before && jdns_next_timer(s) > 1000);
+    jdns_set_handle_writable(s, 7);
+    jdns_step(s);
+    assert(f.sends == before + 1);
+    if(cancel)
+        check_answer(&f, 0xe00000fb, 5353, 1); // only a goodbye
+    else
+        check_answer(&f, 0x7f000001, 53000, 1);
+    jdns_step(s);
+    assert(f.sends == before + 1);
+    jdns_rr_delete(rr);
+    jdns_session_delete(s);
+}
+
+static void queued_error_survives_probe(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int id = jdns_query(s, (const unsigned char *)"bad..local.", JDNS_RTYPE_PTR);
+    jdns_probe(s);
+    consume_event(s, JDNS_EVENT_RESPONSE, id, JDNS_STATUS_ERROR);
+    assert(!next_event(s));
+    jdns_session_delete(s);
+}
+
 static void protocol_tests(void)
 {
+    blocked_reply(0);
+    blocked_reply(1);
+    queued_error_survives_probe();
     question_routing();
     ipv6_routing();
     legacy_srv_target();

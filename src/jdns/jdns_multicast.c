@@ -224,6 +224,42 @@ int _multicast_query(jdns_session_t *s, const unsigned char *name, int qtype)
     return req_id;
 }
 
+static void clear_pending(jdns_session_t *s)
+{
+    jdns_packet_delete(s->mdns_pending);
+    jdns_address_delete(s->mdns_destination);
+    s->mdns_pending = 0;
+    s->mdns_destination = 0;
+}
+
+/* Discard an obsolete snapshot only when its contents are affected. A
+ * blocked reply to an independent question can still be retried. */
+static void invalidate_pending(jdns_session_t *s, const unsigned char *name, int type)
+{
+    const jdns_packet_t *packet = s->mdns_pending;
+    int i;
+    if(!packet)
+        return;
+    for(i = 0; i < packet->questions->count; ++i)
+    {
+        const jdns_packet_question_t *q = packet->questions->item[i];
+        if(q->qtype == type && jdns_domain_cmp(q->qname->data, name))
+        {
+            clear_pending(s);
+            return;
+        }
+    }
+    for(i = 0; i < packet->answerRecords->count; ++i)
+    {
+        const jdns_packet_resource_t *rr = packet->answerRecords->item[i];
+        if(rr->qtype == type && jdns_domain_cmp(rr->qname->data, name))
+        {
+            clear_pending(s);
+            return;
+        }
+    }
+}
+
 void _multicast_cancel(jdns_session_t *s, int req_id)
 {
     int n;
@@ -237,6 +273,8 @@ void _multicast_cancel(jdns_session_t *s, int req_id)
             // if no one else is depending on this request, then take action
             if(q->req_ids_count == 0)
             {
+                if(s->mdns_pending && !s->mdns_pending->opts.qr)
+                    invalidate_pending(s, q->qname, q->qtype);
                 mdnsd_query(s->mdns, (char *)q->qname, q->qtype, NULL, 0);
                 list_remove(s->queries, q);
             }
@@ -297,7 +335,7 @@ void _multicast_pubresult(int result, char *name, int type, void *arg)
         event->status = JDNS_STATUS_CONFLICT;
         _append_event_and_hold_id(s, event);
 
-        // remove the item
+        invalidate_pending(s, pub->qname, pub->qtype);
         list_remove(s->published, pub);
     }
 }
@@ -544,6 +582,7 @@ void _multicast_update_publish(jdns_session_t *s, int id, const jdns_rr_t *rr)
     if(!valid_publication(rr) || rr->type != pub->qtype || !jdns_domain_cmp(rr->owner, pub->qname))
         return;
 
+    invalidate_pending(s, pub->qname, pub->qtype);
     r = pub->rec;
 
     // We still own a unique name: update it in place using cache-flush.
@@ -574,6 +613,7 @@ void _multicast_cancel_publish(jdns_session_t *s, int id)
         published_item_t *i = (published_item_t *)s->published->item[n];
         if(i->id == id)
         {
+            invalidate_pending(s, i->qname, i->qtype);
             mdnsd_done(s->mdns, i->rec);
             list_remove(s->published, i);
             break;
@@ -594,11 +634,12 @@ void _multicast_flush(jdns_session_t *s)
     for(n = s->events->count - 1; n >= 0; --n)
     {
         event_t *e = (event_t *)s->events->item[n];
-        if(e->event->type == JDNS_EVENT_RESPONSE)
+        if(e->event->type == JDNS_EVENT_RESPONSE && e->event->status == JDNS_STATUS_SUCCESS)
             list_remove(s->events, e);
     }
 
     // start over with mdnsd
+    clear_pending(s);
     mdnsd_free(s->mdns);
     s->mdns = mdnsd_new(0x0001, 1000, s->port, _callback_time_now, _callback_rand_int, s);
 
@@ -629,70 +670,48 @@ void _multicast_flush(jdns_session_t *s)
 
 int jdns_step_multicast(jdns_session_t *s)
 {
-    int need_read, need_write;
     uint64_t delay;
     struct mytimeval *tv;
     jdns_packet_t *packet;
-    int flags;
-
-    need_read = 0;
-    need_write = 0;
 
     if(s->shutdown == 1)
-        mdnsd_shutdown(s->mdns);
-
-    while(1)
     {
-        jdns_address_t *addr;
-        unsigned short int port;
-        int ret;
-        unsigned char *buf;
-        int buf_len;
+        clear_pending(s);
+        mdnsd_shutdown(s->mdns);
+    }
 
-        /* Do not dequeue/serialize an mDNS message while output is blocked.
-         * mdnsd_out() consumes pending work and allocates a packet, so calling
-         * it before checking writability both leaked memory and lost packets. */
-        if(!s->handle_writable)
+    while(s->handle_writable)
+    {
+        // mdnsd_out consumes work. Retain the exported packet if the
+        // transport declines it, including a one-shot unicast response.
+        if(!s->mdns_pending)
         {
-            need_write = 1;
-            break;
-        }
-        if(!mdnsd_out(s->mdns, &packet, &addr, &port))
-            break;
-
-        if(!jdns_packet_export(packet, JDNS_UDP_MUL_OUT_MAX))
-        {
-            _debug_line(s, "outgoing packet export error, not sending");
-            jdns_address_delete(addr);
-            jdns_packet_delete(packet);
-            continue;
-        }
-
-        buf = packet->raw_data;
-        buf_len = packet->raw_size;
-
-        // multicast
-        if(!addr)
-        {
-            addr = jdns_address_copy(s->maddr);
-            port = s->port;
+            jdns_address_t *addr;
+            unsigned short port;
+            if(!mdnsd_out(s->mdns, &packet, &addr, &port))
+                break;
+            if(!jdns_packet_export(packet, JDNS_UDP_MUL_OUT_MAX))
+            {
+                _debug_line(s, "outgoing packet export error, not sending");
+                jdns_address_delete(addr);
+                jdns_packet_delete(packet);
+                continue;
+            }
+            s->mdns_pending = packet;
+            s->mdns_destination = addr ? addr : jdns_address_copy(s->maddr);
+            s->mdns_port = addr ? port : s->port;
         }
 
-        _debug_line(s, "SEND %s:%d (size=%d)", addr->c_str, port, buf_len);
-        _print_hexdump(s, buf, buf_len);
-
-        ret = s->datagram.transport_write(s, s->cb.app, s->handle, addr, port, buf, buf_len);
-
-        jdns_address_delete(addr);
-        jdns_packet_delete(packet);
-
-        // if we can't write the packet, oh well
-        if(ret == 0)
+        packet = s->mdns_pending;
+        _debug_line(s, "SEND %s:%d (size=%d)", s->mdns_destination->c_str, s->mdns_port, packet->raw_size);
+        _print_hexdump(s, packet->raw_data, packet->raw_size);
+        if(!s->datagram.transport_write(s, s->cb.app, s->handle, s->mdns_destination,
+                                        s->mdns_port, packet->raw_data, packet->raw_size))
         {
             s->handle_writable = 0;
-            need_write = 1;
             break;
         }
+        clear_pending(s);
     }
 
     if(s->shutdown == 1)
@@ -703,10 +722,6 @@ int jdns_step_multicast(jdns_session_t *s)
         s->shutdown = 2;
         return 0;
     }
-
-    // let's always ask for reads, just so the user doesn't have to
-    //  worry about what should happen to incoming packets otherwise
-    need_read = 1;
 
     if(s->handle_readable)
     {
@@ -768,12 +783,10 @@ int jdns_step_multicast(jdns_session_t *s)
         }
     }
 
-    tv = mdnsd_sleep(s->mdns);
+    tv = mdnsd_sleep(s->mdns, s->handle_writable);
     delay = tv->tv_sec * 1000 + tv->tv_usec / 1000;
     // Avoid early wakeups without wrapping the public signed timer.
     s->next_timer = delay > INT_MAX - 2 ? INT_MAX : (int)delay + 2;
-    flags = JDNS_STEP_TIMER;
-    if(need_read || need_write)
-        flags |= JDNS_STEP_HANDLE;
-    return flags;
+    // Always listen for incoming datagrams, including when output is blocked.
+    return JDNS_STEP_TIMER | JDNS_STEP_HANDLE;
 }

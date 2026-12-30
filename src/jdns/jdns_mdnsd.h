@@ -77,7 +77,7 @@ void mdnsd_in(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp, cons
 int mdnsd_out(mdnsd d, jdns_packet_t **m, jdns_address_t **addr, unsigned short int *port);
 //
 // returns the max wait-time until mdnsd_out() needs to be called again
-struct mytimeval *mdnsd_sleep(mdnsd d);
+struct mytimeval *mdnsd_sleep(mdnsd d, int writable);
 //
 ////////////
 

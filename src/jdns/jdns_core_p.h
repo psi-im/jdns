@@ -136,6 +136,10 @@ struct jdns_session
 
     // mdns
     mdnsd mdns;
+    // At most one exported datagram can be waiting for writability.
+    jdns_packet_t *mdns_pending;
+    jdns_address_t *mdns_destination;
+    int mdns_port;
     list_t *published;
     jdns_address_t *maddr;
 };
