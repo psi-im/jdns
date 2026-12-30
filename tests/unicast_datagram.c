@@ -5,12 +5,16 @@
 #endif
 #include <assert.h>
 #include <string.h>
+#include <stdlib.h>
 
 typedef struct {
     int now, serial, blocked, sends;
     int port, length, pending;
     unsigned long source;
     unsigned char reply[1024];
+    int tcp, declined, attempts, cancelled, last_id;
+    int query_length;
+    unsigned char query[512];
 } Network;
 
 static int clock_now(jdns_session_t *s, void *app)
@@ -71,6 +75,9 @@ static int send_udp(jdns_session_t *s, void *app, int handle, const jdns_address
     (void)s;
     assert(handle == 7 && addr && !addr->isIpv6);
     assert(size > 16 && size + sizeof(answer) <= sizeof(net->reply));
+    assert(size <= (int)sizeof(net->query));
+    net->query_length = size;
+    memcpy(net->query, data, (size_t)size);
     net->source = addr->addr.v4;
     net->port = port;
     memcpy(net->reply, data, (size_t)size);
@@ -83,6 +90,26 @@ static int send_udp(jdns_session_t *s, void *app, int handle, const jdns_address
         return 0;
     ++net->sends;
     return 1;
+}
+
+static int send_tcp(jdns_session_t *s, void *app, int id, const jdns_address_t *addr,
+                    int port, const unsigned char *data, int size)
+{
+    Network *net = (Network *)app;
+    (void)s;
+    assert(!addr->isIpv6 && addr->addr.v4 == net->source && port == net->port);
+    assert(size == net->query_length && !memcmp(data, net->query, (size_t)size));
+    ++net->attempts;
+    net->last_id = id;
+    return !net->declined;
+}
+
+static void cancel_tcp(jdns_session_t *s, void *app, int id)
+{
+    Network *net = (Network *)app;
+    (void)s;
+    assert(id == net->last_id);
+    ++net->cancelled;
 }
 
 static void configure(jdns_session_t *s, int first, int second)
@@ -121,6 +148,15 @@ static jdns_session_t *start(Network *net, int legacy, int *id)
     io.transport_write = send_udp;
     s = jdns_session_new(&common);
     assert(s && jdns_init_unicast(s, &io, NULL, 0));
+    if(net->tcp) {
+        jdns_tcp_callbacks_t tcp = {0};
+        tcp.tcp_send = send_tcp;
+        assert(!jdns_set_tcp_fallback(s, &tcp));
+        tcp.tcp_cancel = cancel_tcp;
+        assert(jdns_set_tcp_fallback(s, &tcp));
+        assert(jdns_set_tcp_fallback(s, NULL));
+        assert(jdns_set_tcp_fallback(s, &tcp));
+    }
     configure(s, !legacy, !legacy);
     *id = jdns_query(s, (const unsigned char *)"test.local.", JDNS_RTYPE_A);
     assert(*id >= 0);
@@ -245,8 +281,192 @@ static void check_legacy(void)
     jdns_session_delete(s);
 }
 
+static void expect_status(jdns_session_t *s, int id, int status)
+{
+    jdns_event_t *e = jdns_next_event(s);
+    assert(e && e->id == id && e->type == JDNS_EVENT_RESPONSE && e->status == status);
+    if(status == JDNS_STATUS_SUCCESS)
+        assert(e->response && e->response->answerCount == 1);
+    jdns_event_delete(e);
+    assert(!jdns_next_event(s));
+}
+
+static void truncated(jdns_session_t *s, Network *net)
+{
+    net->reply[2] |= 2;
+    deliver(s, net, -1);
+    net->reply[2] &= (unsigned char)~2;
+}
+
+static void check_tcp_success(void)
+{
+    Network net = {0};
+    jdns_session_t *s;
+    int id, second, first;
+    net.tcp = 1;
+    s = start(&net, 0, &id);
+    assert(!jdns_set_tcp_fallback(s, NULL));
+
+    ++net.port;
+    truncated(s, &net);
+    --net.port;
+    net.reply[13] ^= 1;
+    truncated(s, &net);
+    net.reply[13] ^= 1;
+    first = net.length;
+    net.length = net.query_length - 1;
+    truncated(s, &net);
+    assert(!net.attempts);
+    // The question must fit, even if the answer itself was cut short.
+    net.length = first - 2;
+    truncated(s, &net);
+    net.length = first;
+    assert(net.attempts == 1);
+    truncated(s, &net);
+    assert(net.attempts == 1);
+    second = jdns_query(s, (const unsigned char *)"TEST.local.", JDNS_RTYPE_A);
+    jdns_cancel_query(s, id);
+    net.now = 3000;
+    jdns_step(s);
+    assert(net.sends == 1 && !net.cancelled && !jdns_next_event(s));
+    assert(!jdns_async_complete(s, net.last_id + 1, net.reply, net.length));
+    assert(jdns_async_complete(s, net.last_id, net.reply, net.length));
+    assert(!jdns_async_complete(s, net.last_id, net.reply, net.length));
+    expect_status(s, second, JDNS_STATUS_SUCCESS);
+    id = jdns_query(s, (const unsigned char *)"test.local.", JDNS_RTYPE_A);
+    jdns_step(s);
+    expect_status(s, id, JDNS_STATUS_SUCCESS);
+    assert(net.sends == 1 && net.attempts == 1 && !net.cancelled);
+    jdns_session_delete(s);
+}
+
+static void check_tcp_retry(int kind)
+{
+    Network net = {0};
+    int id, attempt;
+    jdns_session_t *s;
+    net.tcp = 1;
+    s = start(&net, 0, &id);
+    truncated(s, &net);
+    attempt = net.last_id;
+    if(kind == 0)
+        assert(jdns_async_fail(s, attempt, JDNS_STATUS_ERROR));
+    if(kind == 1)
+        configure(s, 0, 1);
+    if(kind == 2)
+        net.now = 5000;
+    if(kind == 3) {
+        net.reply[2] |= 2; // no recursion on TCP TC
+        assert(!jdns_async_complete(s, attempt, net.reply, net.length));
+    }
+    if(kind == 4) {
+        net.reply[0] ^= 1;
+        assert(!jdns_async_complete(s, attempt, net.reply, net.length));
+    }
+    jdns_step(s);
+    assert(net.cancelled == (kind == 1 || kind == 2));
+    assert(net.sends == 2 && net.source == 0xc0000202 && !jdns_next_event(s));
+    truncated(s, &net);
+    assert(net.attempts == 2 && net.last_id != attempt);
+    assert(!jdns_async_fail(s, attempt, JDNS_STATUS_ERROR));
+    assert(!jdns_async_complete(s, attempt, net.reply, net.length));
+    assert(jdns_async_complete(s, net.last_id, net.reply, net.length));
+    expect_status(s, id, JDNS_STATUS_SUCCESS);
+    jdns_session_delete(s);
+}
+
+static void check_tcp_retirement(int kind)
+{
+    Network net = {0};
+    int id;
+    jdns_session_t *s;
+    net.tcp = 1;
+    s = start(&net, 0, &id);
+    configure(s, 1, 0);
+    truncated(s, &net);
+    assert(net.attempts == 1);
+    if(kind == 0) {
+        net.now = 4999;
+        jdns_step(s);
+        assert(!jdns_next_event(s) && net.cancelled == 0);
+        ++net.now;
+        jdns_step(s);
+        expect_status(s, id, JDNS_STATUS_TIMEOUT);
+    }
+    if(kind == 1)
+        jdns_cancel_query(s, id);
+    if(kind == 2)
+        jdns_shutdown(s);
+    if(kind == 4) {
+        // The stream callback can run before a delayed timer notification.
+        net.now = 5001;
+        assert(!jdns_async_complete(s, net.last_id, net.reply, net.length));
+        expect_status(s, id, JDNS_STATUS_TIMEOUT);
+    }
+    if(kind != 3) {
+        assert(!jdns_async_complete(s, net.last_id, net.reply, net.length));
+        assert(!jdns_async_fail(s, net.last_id, JDNS_STATUS_TIMEOUT));
+        assert(!jdns_next_event(s));
+    }
+    jdns_session_delete(s);
+    assert(net.cancelled == (kind == 4 ? 0 : 1));
+}
+
+static void check_tcp_declined_or_legacy(int legacy)
+{
+    Network net = {0};
+    jdns_session_t *s;
+    int id;
+    net.tcp = net.declined = 1;
+    s = start(&net, legacy, &id);
+    if(!legacy)
+        configure(s, 1, 0);
+    else
+        net.source = 0xc0000203;
+    net.reply[2] |= 2;
+    net.pending = 1;
+    jdns_set_handle_readable(s, 7);
+    jdns_step(s);
+    expect_status(s, id, JDNS_STATUS_ERROR);
+    assert(net.attempts == !legacy && net.cancelled == 0);
+    jdns_session_delete(s);
+}
+
+static void check_large_tcp_response(void)
+{
+    Network net = {0};
+    int id, extra;
+    unsigned char *reply = (unsigned char *)calloc(65535, 1);
+    jdns_session_t *s;
+    net.tcp = 1;
+    s = start(&net, 0, &id);
+    truncated(s, &net);
+    // A valid 65535-byte DNS frame with one large opaque additional RR.
+    assert(reply);
+    memcpy(reply, net.reply, (size_t)net.length);
+    reply[11] = 1;
+    reply[net.length + 2] = 99;
+    reply[net.length + 4] = 1;
+    extra = 65535 - net.length - 11;
+    reply[net.length + 9] = (unsigned char)(extra >> 8);
+    reply[net.length + 10] = (unsigned char)extra;
+    assert(jdns_async_complete(s, net.last_id, reply, 65535));
+    expect_status(s, id, JDNS_STATUS_SUCCESS);
+    free(reply);
+    jdns_session_delete(s);
+}
+
 int main(void)
 {
+    int kind;
+    check_tcp_success();
+    for(kind = 0; kind < 5; ++kind)
+        check_tcp_retry(kind);
+    for(kind = 0; kind < 5; ++kind)
+        check_tcp_retirement(kind);
+    check_tcp_declined_or_legacy(0);
+    check_tcp_declined_or_legacy(1);
+    check_large_tcp_response();
     check_matching();
     check_pending_and_removed();
     check_legacy();

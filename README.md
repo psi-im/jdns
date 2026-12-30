@@ -13,7 +13,7 @@ under the MIT license.
 | Unicast DNS | Asynchronous queries, including A, AAAA, SRV, MX, TXT, PTR, CNAME and other DNS record types (unknown types can be handled as raw RDATA). |
 | DNS resolution engine | DNS wire encoding/decoding, CNAME traversal, TTL caching/expiration and coalescing of identical concurrent queries. |
 | Multicast DNS | mDNS queries, ongoing discovery, record publication, updates and conflict handling using the bundled `mdnsd` engine. |
-| UDP | Built-in datagram transport for conventional DNS and mDNS. |
+| UDP | Built-in datagram transport for conventional DNS and mDNS. QJDns retries truncated ordinary unicast replies over TCP to the same endpoint. |
 | DNS over TCP | `QJDnsTcpTransport` implements DNS-over-TCP framing (RFC 7766), with explicit Qt proxy configuration, including SOCKS5. |
 | DNS over HTTPS | `QJDnsHttpTransport` implements RFC 8484 using Qt Network. **HTTPS is required**; plain HTTP and redirects are rejected. Its `QNetworkAccessManager` may be supplied or internally owned. |
 | Custom backends | `QJDnsExternalTransport` passes complete DNS wire requests to an application-owned asynchronous backend (for example, a custom HTTP/TLS stack). |
@@ -23,6 +23,14 @@ under the MIT license.
 The C API supplies callbacks for the application's clock, randomness and
 network I/O; it has no Qt dependency. The Qt wrapper supplies the event-loop
 integration and the concrete transport implementations.
+
+For C applications, call `jdns_set_tcp_fallback()` after
+`jdns_init_unicast()` and before starting queries. The callbacks provide
+asynchronous stream I/O to the configured numeric server and port. Use
+`jdns_async_complete()` or `jdns_async_fail()` with the attempt ID supplied
+to `tcp_send()`. The stream backend handles the two-byte length prefix.
+Existing UDP-only callers can keep using the original datagram callbacks.
+Managed resolvers and multicast queries never invoke the TCP retry hook.
 
 **Scope:** JDNS is a DNS/mDNS building block, not a complete DNS-SD/Bonjour
 service-discovery framework. The application handles service browsing policy,

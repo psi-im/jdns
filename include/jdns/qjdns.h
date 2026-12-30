@@ -299,9 +299,10 @@ public:
      * @param type DNS record type, such as QJDns::Srv or QJDns::A.
      * @return JDNS request identifier; use it for resultsReady(), error(),
      * and queryCancel(). Negative values indicate failure; zero is valid.
-     * @note The query uses only this instance's selected transport. For a
-     * native query transport, completion and timeouts originate from that
-     * transport; no implicit system-DNS retry is performed.
+     * @note The standard unicast UDP backend retries a matching truncated
+     * reply over TCP to the same address and port. Native query transports
+     * manage their own completion and timeouts, with no implicit system-DNS
+     * retry.
      */
     int queryStart(const QByteArray &name, int type);
 

@@ -509,6 +509,140 @@ private slots:
         QCOMPARE(queryCount, 1);
     }
 
+    void udpTruncation_data()
+    {
+        QTest::addColumn<QByteArray>("scenario");
+        QTest::newRow("large-fragmented-frame") << QByteArray("success");
+        QTest::newRow("last-consumer-cancels") << QByteArray("cancel");
+        QTest::newRow("removed-server") << QByteArray("reconfigure");
+        QTest::newRow("bad-frame") << QByteArray("failure");
+        QTest::newRow("wrong-transaction") << QByteArray("ignore");
+    }
+
+    void udpTruncation()
+    {
+        QFETCH(QByteArray, scenario);
+        QTcpServer tcp;
+        QUdpSocket udp;
+        // Reserve a numeric endpoint with the same port for both protocols.
+        for(int attempt = 0; attempt < 8; ++attempt) {
+            QVERIFY(tcp.listen(QHostAddress::LocalHost, 0));
+            if(udp.bind(QHostAddress(QHostAddress::LocalHost), tcp.serverPort()))
+                break;
+            tcp.close();
+        }
+        QVERIFY(tcp.isListening());
+        QJDns dns;
+        QVERIFY(dns.init(QJDns::Unicast, QHostAddress::LocalHost));
+        QJDns::NameServer ns;
+        ns.address = QHostAddress::LocalHost;
+        ns.port = tcp.serverPort();
+        QVERIFY(dns.setNameServers({ns}));
+
+        int replies = 0, failures = 0, lastId = -1;
+        bool valid = false;
+        connect(&dns, &QJDns::resultsReady, &dns, [&](int id, const QJDns::Response &r) {
+            ++replies;
+            lastId = id;
+            valid = containsExpectedSrv(r);
+        });
+        connect(&dns, &QJDns::error, &dns, [&](int id, QJDns::Error) {
+            ++failures;
+            lastId = id;
+        });
+        const QByteArray name("_xmpp-client._tcp.example.com.");
+        const int id = dns.queryStart(name, QJDns::Srv);
+        QVERIFY(id > 0);
+        QTRY_VERIFY_WITH_TIMEOUT(udp.hasPendingDatagrams(), 3000);
+        QByteArray request(int(udp.pendingDatagramSize()), char(0));
+        QHostAddress sender;
+        quint16 port = 0;
+        QVERIFY(udp.readDatagram(request.data(), request.size(), &sender, &port) == request.size());
+        QVERIFY(request.size() >= 12);
+        QByteArray truncated = request;
+        truncated[2] = char(0x83); // response, TC, RD
+        truncated[3] = char(0x80);
+        if(scenario == "ignore")
+            truncated[0] = char(quint8(truncated.at(0)) ^ 1);
+        QVERIFY(udp.writeDatagram(truncated, sender, port) == truncated.size());
+        if(scenario == "ignore") {
+            const auto answer = srvAnswer(request);
+            QVERIFY(udp.writeDatagram(answer, sender, port) == answer.size());
+            QTRY_COMPARE_WITH_TIMEOUT(replies, 1, 3000);
+            QVERIFY(valid && !tcp.hasPendingConnections());
+            QCOMPARE(failures, 0);
+            return;
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(tcp.hasPendingConnections() || replies || failures, 3000);
+        QCOMPARE(replies + failures, 0);
+        auto *socket = tcp.nextPendingConnection();
+        QVERIFY(socket);
+        QCOMPARE(socket->peerAddress(), sender);
+        QTRY_VERIFY_WITH_TIMEOUT(socket->bytesAvailable() >= request.size() + 2, 3000);
+        const auto query = socket->readAll();
+        QCOMPARE(int(get16(query, 0)), int(request.size()));
+        QCOMPARE(query.mid(2), request);
+
+        if(scenario == "cancel") {
+            dns.queryCancel(id);
+            QTRY_COMPARE_WITH_TIMEOUT(socket->state(), QAbstractSocket::UnconnectedState, 3000);
+            QCOMPARE(replies + failures, 0);
+        } else if(scenario == "reconfigure") {
+            QVERIFY(dns.setNameServers({}));
+            QTRY_COMPARE_WITH_TIMEOUT(socket->state(), QAbstractSocket::UnconnectedState, 3000);
+            QTRY_COMPARE_WITH_TIMEOUT(failures, 1, 3000);
+            QCOMPARE(lastId, id);
+            QCOMPARE(replies, 0);
+        } else if(scenario == "failure") {
+            QCOMPARE(socket->write(QByteArray::fromHex("0001")), qint64(2));
+            QTRY_COMPARE_WITH_TIMEOUT(failures, 1, 3000);
+            QCOMPARE(lastId, id);
+            QCOMPARE(replies, 0);
+        } else {
+            QByteArray answer = srvAnswer(request);
+            // A private-use additional record takes the answer over 16 KiB.
+            answer[11] = 1;
+            answer += QByteArray::fromHex("c00cff0000010000003c");
+            put16(&answer, 17000);
+            answer += QByteArray(17000, char(0));
+            QByteArray framed;
+            put16(&framed, quint16(answer.size()));
+            framed += answer;
+            QCOMPARE(socket->write(framed.left(1)), qint64(1));
+            QTimer::singleShot(10, socket, [socket, framed]() { socket->write(framed.mid(1)); });
+            QTRY_VERIFY_WITH_TIMEOUT(replies || failures, 3000);
+            QVERIFY(valid);
+            QCOMPARE(lastId, id);
+            QCOMPARE(replies, 1);
+            const int cached = dns.queryStart(name, QJDns::Srv);
+            QTRY_COMPARE_WITH_TIMEOUT(replies, 2, 3000);
+            QCOMPARE(lastId, cached);
+            QCOMPARE(failures, 0);
+        }
+        QVERIFY(!udp.hasPendingDatagrams() && !tcp.hasPendingConnections());
+    }
+
+    void externalTruncationStaysOnManagedTransport()
+    {
+        auto *external = new QJDnsExternalTransport;
+        std::unique_ptr<QJDns> dns(QJDns::create(external, nullptr));
+        QVERIFY(dns);
+        int attempts = 0, failed = -1;
+        connect(external, &QJDnsExternalTransport::queryRequested, external,
+                [&](int id, const QByteArray &query) {
+            ++attempts;
+            QByteArray truncated = srvAnswer(query);
+            truncated[2] = char(0x83);
+            external->completeRequest(id, truncated);
+        });
+        connect(dns.get(), &QJDns::error, dns.get(), [&](int id, QJDns::Error) { failed = id; });
+        const int id = dns->queryStart("_xmpp-client._tcp.example.com.", QJDns::Srv);
+        QVERIFY(id > 0);
+        QTRY_COMPARE_WITH_TIMEOUT(failed, id, 3000);
+        QCOMPARE(attempts, 1);
+        QVERIFY(dns->findChildren<QTcpSocket *>().isEmpty());
+    }
+
     void nativeQueryTransportRejectsNameserverListAndMulticast()
     {
         auto *external = new QJDnsExternalTransport;

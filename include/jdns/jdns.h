@@ -449,6 +449,38 @@ typedef struct jdns_async_callbacks
     void (*cancel)(jdns_session_t *s, void *app, int id);
 } jdns_async_callbacks_t;
 
+/**
+ * @brief Optional asynchronous TCP retry for ordinary UDP unicast sessions.
+ * Supply complete unframed DNS messages. The application owns the stream,
+ * including its two-byte framing and any interface or proxy policy.
+ */
+typedef struct jdns_tcp_callbacks
+{
+    /**
+     * @brief Retry a truncated response over TCP to the same DNS endpoint.
+     * @param s Resolver session.
+     * @param app Context from jdns_callbacks_t::app.
+     * @param id Unique pending attempt ID for jdns_async_complete() or jdns_async_fail().
+     * @param server Numeric destination, borrowed for the duration of this call.
+     * @param port Destination port of the original UDP request.
+     * @param packet Unframed DNS query, borrowed for this callback only.
+     * @param size Query length in bytes.
+     * @return 1 if accepted, 0 to decline this attempt.
+     * @warning Queue completion on the session thread. Never reenter JDNS
+     * from either callback.
+     */
+    int (*tcp_send)(jdns_session_t *s, void *app, int id, const jdns_address_t *server,
+                    int port, const unsigned char *packet, int size);
+
+    /**
+     * @brief Abandon a pending stream attempt. Late completion is ignored.
+     * @param s Resolver session.
+     * @param app Context from jdns_callbacks_t::app.
+     * @param id Attempt ID passed to tcp_send().
+     */
+    void (*tcp_cancel)(jdns_session_t *s, void *app, int id);
+} jdns_tcp_callbacks_t;
+
 typedef struct jdns_event
 {
     /**
@@ -498,6 +530,18 @@ JDNS_EXPORT int jdns_init_unicast(jdns_session_t *s, const jdns_datagram_callbac
                                   const jdns_address_t *addr, int port);
 
 /**
+ * @brief Enable TCP retry for matching truncated UDP replies.
+ * @param s An initialized datagram unicast session with no active queries.
+ * @param callbacks Both callbacks are required. Pass NULL to disable retries.
+ * @return 1 on success, 0 for an incompatible session or callback table.
+ * @note The table is copied. Each session supports 32 simultaneous
+ * attempts, each with a five-second deadline.
+ * On failure, the resolver may try another configured server. Multicast
+ * destinations and managed transports never use this callback.
+ */
+JDNS_EXPORT int jdns_set_tcp_fallback(jdns_session_t *s, const jdns_tcp_callbacks_t *callbacks);
+
+/**
  * @brief Initialize native asynchronous unicast DNS without binding a socket.
  * @param s Session with shared clock/entropy/debug callbacks.
  * @param callbacks Native async send/cancel transport vtable.
@@ -510,27 +554,26 @@ JDNS_EXPORT int jdns_init_async_unicast(jdns_session_t *s, const jdns_async_call
 
 /**
  * @brief Deliver a complete DNS response for an async request.
- * @param s Initialized native asynchronous unicast session.
- * @param request_id ID passed to async_send(), not DNS transaction ID.
+ * @param s Native asynchronous unicast session or UDP session with TCP retry.
+ * @param request_id Attempt ID passed to send() or tcp_send().
  * @param data Unframed DNS wire response.
  * @param size Response size.
  * @return 1 if accepted; 0 if cancelled, malformed or mismatched.
- * @note Only the query with the matching request ID and DNS header ID
- * and matching question can consume the reply. Resolve truncation in
- * the transport before completion. A reply with TC set ends the request
- * with JDNS_STATUS_ERROR and is never cached.
+ * @note The attempt ID, DNS header ID and question must match. A reply
+ * with TC set fails this attempt and is never cached. Native transports
+ * resolve truncation internally before reporting completion.
  */
 JDNS_EXPORT int jdns_async_complete(jdns_session_t *s, int request_id,
     const unsigned char *data, int size);
 
 /**
  * @brief Report an asynchronous I/O failure without synthesizing SERVFAIL.
- * @param s Native async session.
- * @param request_id Request ID from async_send().
+ * @param s Native asynchronous unicast session or UDP session with TCP retry.
+ * @param request_id Attempt ID passed to send() or tcp_send().
  * @param status JDNS_STATUS_ERROR or JDNS_STATUS_TIMEOUT.
  * @return 1 if pending query was failed, 0 for stale/unknown request.
- * @note The associated lookup and dependent CNAME parent are finished with
- * an error; no retries or fallback are performed in JDNS.
+ * @note A native failure ends the lookup and any dependent CNAME parent.
+ * For a TCP retry, failure applies only to the current DNS server.
  */
 JDNS_EXPORT int jdns_async_fail(jdns_session_t *s, int request_id, int status);
 
