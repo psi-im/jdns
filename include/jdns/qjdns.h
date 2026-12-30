@@ -347,6 +347,9 @@ signals:
      * @param results Answer, authority and additional record sections.
      * @note Filter answerRecords by the desired DNS type: CNAMEs and other
      * related records may accompany the requested RR type.
+     * For unicast, authorityRecords and additionalRecords describe only
+     * this reply. They are empty on cache hits. Query other names separately
+     * to obtain their answers.
      */
     void resultsReady(int id, const QJDns::Response &results);
 

@@ -1043,6 +1043,70 @@ private slots:
         QCOMPARE(calls, 1);
     }
 
+    void supplementarySectionsStayWithTheWireResponse()
+    {
+        auto *external = new QJDnsExternalTransport;
+        std::unique_ptr<QJDns> dns(QJDns::create(external, nullptr));
+        QVERIFY(dns);
+        int sends = 0;
+        connect(external, &QJDnsExternalTransport::queryRequested, dns.get(),
+                [&](int id, const QByteArray &query) {
+            if(++sends != 1) {
+                external->failRequest(id, QStringLiteral("Independent lookup"));
+                return;
+            }
+            QByteArray reply = srvAnswer(query);
+            reply[9] = 1;  // one authority NS
+            reply[11] = 1; // one additional A for the SRV target
+            reply += encodeName("example.com");
+            reply += QByteArray::fromHex("000200010000003c");
+            const QByteArray ns = encodeName("ns.example.com");
+            put16(&reply, quint16(ns.size()));
+            reply += ns;
+            reply += encodeName("chat.example.com");
+            reply += QByteArray::fromHex("000100010000003c0004c0000201");
+            external->completeRequest(id, reply);
+        });
+
+        QList<QJDns::Response> replies;
+        connect(dns.get(), &QJDns::resultsReady, dns.get(),
+                [&](int, const QJDns::Response &r) { replies += r; });
+        const QByteArray service("_xmpp-client._tcp.example.com.");
+        auto *request = dns->query(service, QJDns::Srv);
+        QSignalSpy ready(request, &QJDnsSharedRequest::resultsReady);
+        QTRY_COMPARE(ready.count(), 1);
+        QVERIFY(request->success());
+        QCOMPARE(request->results().size(), 1);
+        QCOMPARE(request->results().first().type, int(QJDns::Srv));
+        QCOMPARE(replies.size(), 1);
+        const auto response = replies.first();
+        QCOMPARE(response.answerRecords.size(), 1);
+        QVERIFY(containsExpectedSrv(response));
+        QCOMPARE(response.authorityRecords.size(), 1);
+        QCOMPARE(response.authorityRecords.first().type, int(QJDns::Ns));
+        QCOMPARE(response.authorityRecords.first().name, QByteArray("ns.example.com."));
+        QCOMPARE(response.additionalRecords.size(), 1);
+        QCOMPARE(response.additionalRecords.first().owner, QByteArray("chat.example.com."));
+        QCOMPARE(response.additionalRecords.first().address, QHostAddress("192.0.2.1"));
+
+        QVERIFY(dns->queryStart(service, QJDns::Srv) >= 0);
+        QTRY_COMPARE(replies.size(), 2);
+        QCOMPARE(sends, 1);
+        QVERIFY(containsExpectedSrv(replies.last()));
+        QVERIFY(replies.last().authorityRecords.isEmpty());
+        QVERIFY(replies.last().additionalRecords.isEmpty());
+
+        // Neither supplementary section can supply an independent answer.
+        auto *address = dns->query("chat.example.com.", QJDns::A);
+        auto *authority = dns->query("example.com.", QJDns::Ns);
+        QSignalSpy addressDone(address, &QJDnsSharedRequest::resultsReady);
+        QSignalSpy authorityDone(authority, &QJDnsSharedRequest::resultsReady);
+        QTRY_COMPARE(addressDone.count(), 1);
+        QTRY_COMPARE(authorityDone.count(), 1);
+        QCOMPARE(sends, 3);
+        QVERIFY(!address->success() && !authority->success());
+    }
+
     void externalConcurrentQueriesCompleteOutOfOrder()
     {
         auto *external = new QJDnsExternalTransport;

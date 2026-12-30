@@ -598,6 +598,10 @@ void QJDns::Private::doNextStep()
                 QJDns::Response out_response;
                 for(int n = 0; n < e->response->answerCount; ++n)
                     out_response.answerRecords += import_record(e->response->answerRecords[n]);
+                for(int n = 0; n < e->response->authorityCount; ++n)
+                    out_response.authorityRecords += import_record(e->response->authorityRecords[n]);
+                for(int n = 0; n < e->response->additionalCount; ++n)
+                    out_response.additionalRecords += import_record(e->response->additionalRecords[n]);
                 LateResponse lr;
                 lr.id = e->id;
                 lr.response = out_response;
