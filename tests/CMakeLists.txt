@@ -37,6 +37,11 @@ target_link_libraries(qjdns-transport-test PRIVATE
 add_test(NAME qjdns-transports COMMAND qjdns-transport-test)
 set_tests_properties(qjdns-transports PROPERTIES TIMEOUT 30)
 
+if(UNIX AND NOT ANDROID)
+    add_executable(qjdns-coredns-test EXCLUDE_FROM_ALL coredns/client.cpp)
+    target_link_libraries(qjdns-coredns-test PRIVATE QJDns::QJDns Qt${JDNS_QT_MAJOR_VERSION}::Network)
+endif()
+
 add_executable(qjdns-push-test push.cpp)
 set_target_properties(qjdns-push-test PROPERTIES AUTOMOC ON)
 target_link_libraries(qjdns-push-test PRIVATE QJDns::QJDns Qt${JDNS_QT_MAJOR_VERSION}::Test)
