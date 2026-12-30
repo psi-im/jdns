@@ -25,6 +25,13 @@ jobs:
           sudo apt-get install -y build-essential debhelper cmake ninja-build qt6-base-dev pkgconf
           DEB_BUILD_OPTIONS=parallel=4 debian/build-deb
           sudo apt-get install -y ./debs/*.deb
+          sdk=$(pkg-config --modversion jdns)
+          binary=$(dpkg-query -W -f='${Version}' libjdns3)
+          echo "Installed JDNS $binary with SDK $sdk"
+          case "$binary" in
+            "$sdk"|"$sdk"~git*|"$sdk"+git*) ;;
+            *) exit 1 ;;
+          esac
       - name: Verify installed CMake packages
         run: |
           mkdir -p consumer
