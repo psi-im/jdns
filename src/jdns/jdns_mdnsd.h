@@ -107,6 +107,9 @@ mdnsda mdnsd_list(mdnsd d, char *host, int type, mdnsda last);
 ///////////
 // Publishing functions
 //
+// Internal result while checking an established record again (RFC 6762 §9).
+#define MDNSD_REPROBING 2
+
 // create a new unique record (try mdnsda_list first to make sure it's not used)
 //   conflict(arg) called at any point when one is detected and unable to recover
 //   after the first data is set_*(), any future changes effectively expire the old one and attempt to create a new unique record

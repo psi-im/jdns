@@ -197,6 +197,54 @@ static void publish_across_interface_resets(void)
     jdns_session_delete(s);
 }
 
+static void conflicting_address(jdns_session_t *s, FakeNetwork *f, int section)
+{
+    int at;
+    memset(f->received, 0, sizeof(f->received));
+    f->received[2] = 0x84;
+    f->received[section] = 1;
+    at = append_dns_name(f->received, 12, (const char *)probe_owner);
+    put16(f->received + at, JDNS_RTYPE_A);
+    put16(f->received + at + 2, 0x8001);
+    put16(f->received + at + 6, 120);
+    put16(f->received + at + 8, sizeof(probe_high));
+    memcpy(f->received + at + 10, probe_high, sizeof(probe_high));
+    f->received_length = at + 10 + sizeof(probe_high);
+    inject_probe(s, f);
+}
+
+static void established_conflict(int section, int persists)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int before, id = propose(s, probe_owner, JDNS_RTYPE_A, probe_low, 4);
+    pump(s, &f, 30);
+    if(persists)
+        consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_SUCCESS);
+    before = f.sends;
+    conflicting_address(s, &f, section);
+    assert(!next_event(s));
+    f.now += 250;
+    jdns_step(s);
+    assert(f.sends == before + 1);
+    expect_probe(&f, 1, 1);
+    if(persists) {
+        conflicting_address(s, &f, section);
+        consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_CONFLICT);
+        pump(s, &f, 10);
+        assert(f.sends == before + 1);
+    } else {
+        pump(s, &f, 30);
+        consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_SUCCESS);
+        f.source_port = 53000;
+        make_question(&f, JDNS_RTYPE_A, 1);
+        exchange(s, &f, 1);
+        check_answer(&f, 0x7f000001, 53000, 1);
+    }
+    assert(!next_event(s));
+    jdns_session_delete(s);
+}
+
 static void blocked_first_probe(void)
 {
     FakeNetwork f = {0};
@@ -314,6 +362,10 @@ static void tiebreak_tests(void)
     multiple_proposals(1);
     later_record_wins();
     publish_across_interface_resets();
+    established_conflict(7, 1);  // Answer
+    established_conflict(9, 1);  // Authority
+    established_conflict(11, 1); // Additional
+    established_conflict(7, 0);
     blocked_first_probe();
     excessive_conflicts();
 }

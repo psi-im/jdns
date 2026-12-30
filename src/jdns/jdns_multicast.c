@@ -345,7 +345,12 @@ void _multicast_pubresult(int result, char *name, int type, void *arg)
         return;
     }
 
-    if(result == 1)
+    if(result == MDNSD_REPROBING)
+    {
+        revoke_pending_success(s, pub);
+        invalidate_pending(s, pub->qname, pub->qtype);
+    }
+    else if(result == 1)
         report_published(s, pub);
     else
     {

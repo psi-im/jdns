@@ -937,7 +937,7 @@ static void simultaneous_probes(mdnsd d, const jdns_packet_t *m)
 
 static void check_response_conflict(mdnsd d, const jdns_rr_t *an)
 {
-    mdnsdr r, next;
+    mdnsdr r, next, established = NULL;
     int probing = 0;
     if(!an->ttl)
         return;
@@ -950,18 +950,34 @@ static void check_response_conflict(mdnsd d, const jdns_rr_t *an)
             return;
         if(r->unique > 1 && r->unique < 5)
             probing = 1;
+        else if(r->unique == 5 && r->rr.type == an->type)
+            established = r;
     }
 
     // A proposal for ANY claims the name across all types. Ignore answers
     // before our first probe, including while waiting after a lost tie.
     if(probing)
-        note_conflict(d);
-    for(r = _r_next(d, NULL, (char *)an->owner, QTYPE_ANY); r; r = next)
     {
-        next = _r_next(d, r, (char *)an->owner, QTYPE_ANY);
-        if((r->unique > 1 && r->unique < 5) ||
-           (r->unique == 5 && r->rr.ttl && r->rr.type == an->type))
-            _conflict(d, r);
+        note_conflict(d);
+        for(r = _r_next(d, NULL, (char *)an->owner, QTYPE_ANY); r; r = next)
+        {
+            next = _r_next(d, r, (char *)an->owner, QTYPE_ANY);
+            if(r->unique > 1 && r->unique < 5)
+                _conflict(d, r);
+        }
+    }
+
+    // RFC 6762 section 9: an isolated conflict can be a delayed response.
+    // An established record becomes tentative again. Only a conflicting
+    // response during the new probe window ends the operation.
+    if(established)
+    {
+        r = established;
+        _r_unschedule(d, r);
+        r->unique = 1;
+        _r_push(&d->probing, r);
+        _r_publish(d, r);
+        r->pubresult(MDNSD_REPROBING, (char *)r->rr.name, r->rr.type, r->arg);
     }
 }
 
@@ -1219,12 +1235,13 @@ void mdnsd_in(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp, cons
         _cache(d,an);
     }
 
-    // cache additional records
+    // Conflicts may appear in any resource record section of a response.
+    for(i = 0; i < resp->authorityCount; ++i)
+        check_response_conflict(d, resp->authorityRecords[i]);
     for(i=0;i<resp->additionalCount;i++)
     {
         jdns_rr_t *an = resp->additionalRecords[i];
-        if(d->probing)
-            check_response_conflict(d, an);
+        check_response_conflict(d, an);
         _cache(d,an);
     }
 }
@@ -1494,8 +1511,8 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
             unsigned short class = d->class;
             unsigned long ttl;
             r = u->records[i];
-            if(!r || !r->rr.ttl)
-                continue; // withdrawn since the request
+            if(!r || !r->rr.ttl || (r->unique && r->unique < 5))
+                continue; // withdrawn or contested since the request
             ttl = r->rr.ttl;
             if(u->questions)
             {
