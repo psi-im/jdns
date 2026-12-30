@@ -712,8 +712,30 @@ static void system_configuration(void)
     }
 }
 
+static void numeric_addresses(void)
+{
+    jdns_address_t *a = jdns_address_new();
+    jdns_address_t *copy;
+    assert(jdns_address_set_cstr(a, "192.0.2.1"));
+    assert(!a->isIpv6 && a->addr.v4 == 0xc0000201UL);
+    assert(jdns_address_set_cstr(a, "2001:db8::1"));
+    assert(a->isIpv6 && a->addr.v6[0] == 0x20 && a->addr.v6[15] == 1);
+    copy = jdns_address_copy(a);
+    assert(!jdns_address_set_cstr(a, "not-an-address"));
+    assert(!jdns_address_set_cstr(a, "192.0.2.1.invalid"));
+    assert(!jdns_address_set_cstr(a, "2001:db8::1.invalid"));
+    assert(jdns_address_cmp(a, copy));
+    assert(jdns_address_set_cstr(a, "::ffff:192.0.2.1"));
+    assert(a->isIpv6 && a->addr.v6[10] == 255 && a->addr.v6[12] == 192);
+    assert(jdns_address_set_cstr(a, "127.0.0.1"));
+    assert(!a->isIpv6 && a->addr.v4 == 0x7f000001UL);
+    jdns_address_delete(copy);
+    jdns_address_delete(a);
+}
+
 int main(void)
 {
+    numeric_addresses();
     system_configuration();
     incomplete_callbacks_fail_without_network_io();
     success_and_cache();
