@@ -168,6 +168,35 @@ static void later_record_wins(void)
     jdns_session_delete(s);
 }
 
+static void publish_across_interface_resets(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_rr_t *rr = new_ptr_record();
+    int shared, unique = propose(s, probe_owner, JDNS_RTYPE_A, probe_low, 4);
+    pump(s, &f, 6);
+    shared = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    jdns_rr_delete(rr);
+    jdns_probe(s); // success for the old interface is still pending
+    consume_event(s, JDNS_EVENT_PUBLISH, shared, JDNS_STATUS_SUCCESS);
+    assert(!next_event(s));
+    pump(s, &f, 10);
+    consume_event(s, JDNS_EVENT_PUBLISH, unique, JDNS_STATUS_SUCCESS);
+    assert(!next_event(s));
+    jdns_probe(s); // the application already saw the successful publication
+    pump(s, &f, 10);
+    assert(!next_event(s));
+    jdns_cancel_publish(s, shared);
+    jdns_probe(s);
+    f.now += 250;
+    jdns_step(s);
+    f.received_length = make_ptr_response(f.received, 120);
+    inject_probe(s, &f);
+    consume_event(s, JDNS_EVENT_PUBLISH, unique, JDNS_STATUS_CONFLICT);
+    assert(!next_event(s));
+    jdns_session_delete(s);
+}
+
 static void blocked_first_probe(void)
 {
     FakeNetwork f = {0};
@@ -284,6 +313,7 @@ static void tiebreak_tests(void)
     multiple_proposals(0);
     multiple_proposals(1);
     later_record_wins();
+    publish_across_interface_resets();
     blocked_first_probe();
     excessive_conflicts();
 }

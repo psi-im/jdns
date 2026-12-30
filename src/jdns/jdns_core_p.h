@@ -103,6 +103,7 @@ typedef struct published_item
     void (*dtor)(void *);
     int id;
     int mode;
+    int reported;
     unsigned char *qname;
     int qtype;
     mdnsdr rec;

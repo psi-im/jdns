@@ -873,6 +873,7 @@ published_item_t *published_item_new()
 {
     published_item_t *a = alloc_type(published_item_t);
     a->dtor = published_item_delete_generic;
+    a->reported = 0;
     a->qname = 0;
     a->rec = 0;
     a->rr = 0;

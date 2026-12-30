@@ -281,6 +281,42 @@ void _multicast_cancel(jdns_session_t *s, int req_id)
     }
 }
 
+static void report_published(jdns_session_t *s, published_item_t *pub)
+{
+    jdns_event_t *event;
+    jdns_string_t *str;
+
+    if(pub->reported)
+        return;
+    pub->reported = 1;
+    str = _make_printable_cstr((char *)pub->qname);
+    _debug_line(s, "published name %s for type %d", str->data, pub->qtype);
+    jdns_string_delete(str);
+
+    event = jdns_event_new();
+    event->type = JDNS_EVENT_PUBLISH;
+    event->id = pub->id;
+    event->status = JDNS_STATUS_SUCCESS;
+    _append_event(s, event);
+}
+
+// An unread success for a unique publication belongs to the old probe.
+// A success the application already saw remains valid for this operation.
+static void revoke_pending_success(jdns_session_t *s, published_item_t *pub)
+{
+    int n;
+    for(n = s->events->count - 1; n >= 0; --n)
+    {
+        event_t *e = (event_t *)s->events->item[n];
+        if(e->event->type == JDNS_EVENT_PUBLISH && e->event->id == pub->id
+           && e->event->status == JDNS_STATUS_SUCCESS)
+        {
+            list_remove(s->events, e);
+            pub->reported = 0;
+        }
+    }
+}
+
 void _multicast_pubresult(int result, char *name, int type, void *arg)
 {
     jdns_session_t *s;
@@ -310,20 +346,11 @@ void _multicast_pubresult(int result, char *name, int type, void *arg)
     }
 
     if(result == 1)
-    {
-        jdns_string_t *str = _make_printable_cstr(name);
-        _debug_line(s, "published name %s for type %d", str->data, type);
-        jdns_string_delete(str);
-
-        event = jdns_event_new();
-        event->type = JDNS_EVENT_PUBLISH;
-        event->id = pub->id;
-        event->status = JDNS_STATUS_SUCCESS;
-        _append_event(s, event);
-    }
+        report_published(s, pub);
     else
     {
         jdns_string_t *str = _make_printable_cstr(name);
+        revoke_pending_success(s, pub);
         _debug_line(s, "publication failed for %s type %d", str->data, type);
         jdns_string_delete(str);
 
@@ -456,22 +483,6 @@ static int _publish_applyrr(jdns_session_t *s, mdnsdr r, const jdns_rr_t *rr)
     }
 
     return 1;
-}
-
-static void report_published(jdns_session_t *s, published_item_t *pub)
-{
-    jdns_event_t *event;
-    jdns_string_t *str;
-
-    str = _make_printable_cstr((char *)pub->qname);
-    _debug_line(s, "published name %s for type %d", str->data, pub->qtype);
-    jdns_string_delete(str);
-
-    event = jdns_event_new();
-    event->type = JDNS_EVENT_PUBLISH;
-    event->id = pub->id;
-    event->status = JDNS_STATUS_SUCCESS;
-    _append_event(s, event);
 }
 
 // Use the same presentation as imported names for hashing, owner and
@@ -690,7 +701,10 @@ void _multicast_flush(jdns_session_t *s)
 
         i = (published_item_t *)s->published->item[n];
         if(i->mode == JDNS_PUBLISH_UNIQUE)
+        {
+            revoke_pending_success(s, i);
             r = mdnsd_unique(s->mdns, (char *)i->rr->owner, i->rr->type, i->rr->ttl, _multicast_pubresult, s);
+        }
         else
             r = mdnsd_shared(s->mdns, (char *)i->rr->owner, i->rr->type, i->rr->ttl);
         _publish_applyrr(s, r, i->rr);
