@@ -40,13 +40,13 @@ static void inject_probe(jdns_session_t *s, FakeNetwork *f)
     assert(!f->received_length);
 }
 
-static void expect_probe(const FakeNetwork *f, int records)
+static void expect_probe(const FakeNetwork *f, int records, int first)
 {
     int pos = skip_wire_name(f, 12);
     assert(!wire16(f->sent + 2) && wire16(f->sent + 4) == 1);
     assert(wire16(f->sent + 8) == (unsigned)records);
     assert(wire16(f->sent + pos) == JDNS_RTYPE_ANY);
-    assert(wire16(f->sent + pos + 2) == 0x8001);
+    assert(wire16(f->sent + pos + 2) == (first ? 0x8001 : 1));
 }
 
 static void single_proposal(int lose)
@@ -58,7 +58,7 @@ static void single_proposal(int lose)
     f.now = 250;
     jdns_step(s);
     assert(f.sends == 1);
-    expect_probe(&f, 1);
+    expect_probe(&f, 1, 1);
     make_question(&f, JDNS_RTYPE_ANY, 0x8001);
     proposal_rr(&f, JDNS_RTYPE_A, lose ? probe_high : probe_low, 4);
     inject_probe(s, &f);
@@ -75,13 +75,13 @@ static void single_proposal(int lose)
         ++f.now;
         jdns_step(s);
         assert(f.sends == 2);
-        expect_probe(&f, 1);
+        expect_probe(&f, 1, 1);
     }
     for(i = 0; i < 2; ++i) {
         f.now += 250;
         jdns_step(s);
         assert(f.sends == 2 + lose + i && !next_event(s));
-        expect_probe(&f, 1);
+        expect_probe(&f, 1, 0);
     }
     f.now += 249;
     jdns_step(s);
@@ -111,7 +111,7 @@ static void multiple_proposals(int lose)
     f.now = 250;
     jdns_step(s);
     assert(f.sends == 1);
-    expect_probe(&f, 2);
+    expect_probe(&f, 2, 1);
     make_question(&f, JDNS_RTYPE_ANY, 0x8001);
     if(lose)
         srv[5] = 43;
@@ -127,7 +127,7 @@ static void multiple_proposals(int lose)
         jdns_step(s);
         assert(f.sends == 2);
     }
-    expect_probe(&f, 2);
+    expect_probe(&f, 2, lose);
     jdns_cancel_publish(s, a);
     jdns_cancel_publish(s, b);
     jdns_session_delete(s);
@@ -159,7 +159,7 @@ static void later_record_wins(void)
     jdns_step(s); // announcement
     f.now += 250;
     jdns_step(s);
-    expect_probe(&f, 1);
+    expect_probe(&f, 1, 1);
     // An established owner's response to our new ANY probe takes priority.
     f.received_length = make_ptr_response(f.received, 120);
     inject_probe(s, &f);
@@ -184,7 +184,7 @@ static void blocked_first_probe(void)
     jdns_set_handle_writable(s, 7);
     jdns_step(s);
     assert(f.sends == 1);
-    expect_probe(&f, 1);
+    expect_probe(&f, 1, 1);
     f.now += 249;
     jdns_step(s);
     assert(f.sends == 1);
@@ -231,8 +231,53 @@ static void oversized_proposal(void)
     jdns_session_delete(s);
 }
 
+static void peer_probes(int equal)
+{
+    FakeNetwork f[2] = {{0}};
+    jdns_session_t *s[2];
+    int id[2], i, tick, sent[2] = {0}, missed_unicast = 0;
+    for(i = 0; i < 2; ++i) {
+        s[i] = new_multicast(&f[i]);
+        id[i] = propose(s[i], probe_owner, JDNS_RTYPE_A,
+                        i || equal ? probe_high : probe_low, 4);
+    }
+    // Simulate two responders sharing port 5353. Only multicast reaches
+    // both sockets. Route both directions after each step so probes cross.
+    for(tick = 0; tick < 3000; tick += 5) {
+        for(i = 0; i < 2; ++i) {
+            f[i].now = tick;
+            jdns_step(s[i]);
+        }
+        for(i = 0; i < 2; ++i) {
+            FakeNetwork *peer = &f[1 - i];
+            if(f[i].sends == sent[i])
+                continue;
+            assert(f[i].sends == sent[i] + 1);
+            sent[i] = f[i].sends;
+            if(f[i].last_destination == 0x7f000001UL) {
+                ++missed_unicast;
+                continue;
+            }
+            assert(!peer->received_length && f[i].sent_length <= (int)sizeof(peer->received));
+            memcpy(peer->received, f[i].sent, (size_t)f[i].sent_length);
+            peer->received_length = f[i].sent_length;
+            jdns_set_handle_readable(s[1 - i], 7);
+        }
+    }
+    if(!equal)
+        assert(missed_unicast > 0);
+    for(i = 0; i < 2; ++i) {
+        consume_event(s[i], JDNS_EVENT_PUBLISH, id[i],
+                      i || equal ? JDNS_STATUS_SUCCESS : JDNS_STATUS_CONFLICT);
+        assert(!next_event(s[i]));
+        jdns_session_delete(s[i]);
+    }
+}
+
 static void tiebreak_tests(void)
 {
+    peer_probes(0);
+    peer_probes(1);
     oversized_proposal();
     single_proposal(0);
     single_proposal(1);

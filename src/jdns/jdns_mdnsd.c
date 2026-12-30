@@ -1162,7 +1162,7 @@ static void _answer_questions(mdnsd d, const jdns_packet_t *m, const jdns_respon
                 for(j = 0; j < resp->authorityCount; ++j)
                 {
                     const jdns_rr_t *ns = resp->authorityRecords[j];
-                    if(ns->type != r->rr.type || !jdns_domain_cmp(ns->owner, r->rr.name))
+                    if(!jdns_domain_cmp(ns->owner, r->rr.name))
                         continue;
                     probe = 1;
                     break;
@@ -1400,7 +1400,11 @@ static int probe_out(mdnsd d, jdns_packet_t *m)
 
         // One question and every proposed RR for this owner in the same
         // packet. Another owner's retry delay must not affect this name.
-        _a_copyq(m->questions, r->rr.name, QTYPE_ANY, (unsigned short)(d->class | 0x8000));
+        // Ask for a fast unicast defense first. Repeat with QM because
+        // another socket sharing port 5353 can receive the unicast reply
+        // instead of this one (RFC 6762 sections 5.4, 8.1 and 15.1).
+        _a_copyq(m->questions, r->rr.name, QTYPE_ANY,
+                 (unsigned short)(d->class | (r->unique == 1 ? 0x8000 : 0)));
         for(next = _r_next(d, NULL, (char *)r->rr.name, QTYPE_ANY); next;
             next = _r_next(d, next, (char *)r->rr.name, QTYPE_ANY))
         {
