@@ -390,6 +390,114 @@ static void invalid_publication_data(void)
     jdns_session_delete(s);
 }
 
+static void check_announced_ptr(const FakeNetwork *f, const char *target)
+{
+    int at;
+    check_answer(f, 0xe00000fb, 5353, 1);
+    at = skip_wire_name(f, 12) + 10;
+    assert(at < f->sent_length && f->sent[at] == strlen(target));
+    assert(at + 1 + f->sent[at] <= f->sent_length);
+    assert(!memcmp(f->sent + at + 1, target, f->sent[at]));
+}
+
+static void independent_announcements(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_rr_t *rr = new_ptr_record();
+    int id = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_SUCCESS);
+    jdns_step(s);
+    assert(f.sends == 1 && jdns_next_timer(s) == 1002);
+    check_announced_ptr(&f, "sample");
+
+    f.now = 250;
+    jdns_rr_set_PTR(rr, (const unsigned char *)"other._demo._tcp.local.");
+    id = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    jdns_rr_delete(rr);
+    consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_SUCCESS);
+    jdns_step(s);
+    assert(f.sends == 2 && jdns_next_timer(s) == 752);
+    check_announced_ptr(&f, "other");
+
+    f.now = 500;
+    make_question(&f, JDNS_RTYPE_PTR, 1);
+    jdns_set_handle_readable(s, 7);
+    jdns_step(s);
+    f.now = 999;
+    jdns_step(s);
+    assert(f.sends == 2); // a normal question cannot accelerate either record
+    f.now = 1000;
+    jdns_step(s);
+    assert(f.sends == 3 && jdns_next_timer(s) == 252);
+    check_announced_ptr(&f, "sample");
+    f.now = 1250;
+    jdns_step(s);
+    assert(f.sends == 4);
+    check_announced_ptr(&f, "other");
+    f.now = 10000;
+    jdns_step(s);
+    assert(f.sends == 4);
+    jdns_session_delete(s);
+}
+
+static void blocked_announcement(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_rr_t *rr = new_ptr_record();
+    int id = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    jdns_rr_delete(rr);
+    consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_SUCCESS);
+    f.fail_writes = 1;
+    jdns_step(s);
+    assert(!f.sends && !f.fail_writes);
+    f.now = 5000;
+    jdns_set_handle_writable(s, 7);
+    jdns_step(s);
+    assert(f.sends == 1 && jdns_next_timer(s) == 1002);
+    f.now = 5999;
+    jdns_step(s);
+    assert(f.sends == 1);
+    f.now = 6000;
+    jdns_step(s);
+    assert(f.sends == 2);
+    jdns_session_delete(s);
+}
+
+static void defense_during_announcement(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_rr_t *rr = new_ptr_record();
+    int id = jdns_publish(s, JDNS_PUBLISH_UNIQUE, rr);
+    jdns_rr_delete(rr);
+    pump(s, &f, 4);
+    consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_SUCCESS);
+    assert(f.sends == 4); // three probes, then the first announcement
+    check_announced_ptr(&f, "sample");
+    f.now += 100;
+    make_question(&f, JDNS_RTYPE_ANY, 1);
+    add_ptr_answer(&f, 120, 1);
+    jdns_set_handle_readable(s, 7);
+    jdns_step(s);
+    f.now += 149;
+    jdns_step(s);
+    assert(f.sends == 4);
+    ++f.now;
+    jdns_step(s);
+    assert(f.sends == 5 && jdns_next_timer(s) == 1002);
+    check_announced_ptr(&f, "sample");
+    f.now += 999;
+    jdns_step(s);
+    assert(f.sends == 5);
+    ++f.now;
+    jdns_step(s);
+    assert(f.sends == 6);
+    check_announced_ptr(&f, "sample");
+    jdns_session_delete(s);
+}
+
 static void blocked_reply(int cancel)
 {
     FakeNetwork f = {0};
@@ -476,6 +584,9 @@ static void queued_error_survives_probe(void)
 
 static void protocol_tests(void)
 {
+    independent_announcements();
+    blocked_announcement();
+    defense_during_announcement();
     blocked_reply(0);
     blocked_reply(1);
     blocked_partial_reply(0);

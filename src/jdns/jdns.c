@@ -945,9 +945,6 @@ jdns_session_t *jdns_session_new(jdns_callbacks_t *callbacks)
     s->held_req_ids = 0;
 
     s->mdns = 0;
-    s->mdns_pending = 0;
-    s->mdns_destination = 0;
-    s->mdns_port = 0;
     s->published = list_new();
     s->maddr = 0;
 
@@ -1007,8 +1004,6 @@ void jdns_session_delete(jdns_session_t *s)
     if(s->held_req_ids)
         free(s->held_req_ids);
 
-    jdns_packet_delete(s->mdns_pending);
-    jdns_address_delete(s->mdns_destination);
     if(s->mdns)
         mdnsd_free(s->mdns);
 

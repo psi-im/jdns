@@ -79,12 +79,9 @@ int mdnsd_out(mdnsd d, jdns_packet_t **m, jdns_address_t **addr, unsigned short 
 //
 // returns the max wait-time until mdnsd_out() needs to be called again
 struct mytimeval *mdnsd_sleep(mdnsd d, int writable);
-// Count probes only once a transport has accepted them.
-void mdnsd_probe_result(mdnsd d, const jdns_packet_t *m, int sent);
-// A blocked question is rebuilt using current cache contents on wakeup.
-void mdnsd_query_result(mdnsd d, const jdns_packet_t *m, int sent);
-// Retire the current direct response once the transport accepts it.
-void mdnsd_unicast_done(mdnsd d);
+// Complete each packet returned by mdnsd_out before invoking it again.
+enum { MDNSD_WRITE_ERROR, MDNSD_WRITE_BLOCKED, MDNSD_WRITE_SENT };
+void mdnsd_out_result(mdnsd d, const jdns_packet_t *packet, int unicast, int result);
 //
 ////////////
 

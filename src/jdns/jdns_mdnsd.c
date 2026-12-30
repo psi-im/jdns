@@ -115,12 +115,12 @@ struct cached
 struct mdnsdr_struct
 {
     struct mdnsda_struct rr;
-    uint64_t multicast_ms, probe_due;
+    uint64_t multicast_ms, probe_due, announce_due;
     // Per-datagram scratch space, separate from the publication queues.
     struct mdnsdr_struct *matched;
     int reply;
     char unique; // 0 shared, 1 pending, 2..4 probing, 5 established
-    int tries;
+    int announcements;
     void (*pubresult)(int, char *, int, void *);
     void *arg;
     struct mdnsdr_struct *next, *list;
@@ -133,7 +133,7 @@ struct mdnsd_struct
     uint64_t cache_revision;
     struct cached *known; // pending Known-Answer list, borrowed from cache
     struct cached *continuation; // restore this cursor if the write blocks
-    struct mytimeval now, sleep, pause, publish;
+    struct mytimeval now, sleep, pause;
     uint64_t conflicts[15], probe_not_before;
     unsigned int next_conflict;
     int class, frame;
@@ -245,14 +245,6 @@ int _a_match(const jdns_rr_t *r, mdnsda a)
         && (!r->rdlength || (a->rdata && !memcmp(r->rdata, a->rdata, r->rdlength)));
 }
 
-// The responder only needs the sign. Avoid unsigned subtraction and narrowing
-// a long delay to an int number of microseconds.
-static int _tvdiff(struct mytimeval old, struct mytimeval new)
-{
-    uint64_t a = _tv_ms(old), b = _tv_ms(new);
-    return (b > a) - (b < a);
-}
-
 // make sure not already on the list, then insert
 void _r_push(mdnsdr *list, mdnsdr r)
 {
@@ -351,8 +343,8 @@ void _r_publish(mdnsd d, mdnsdr r)
         return;
     }
     _r_unschedule(d, r);
-    r->tries = 0;
-    d->publish.tv_sec = d->now.tv_sec; d->publish.tv_usec = d->now.tv_usec;
+    r->announcements = 0;
+    r->announce_due = _tv_ms(d->now);
     _r_push(&d->a_publish,r);
 }
 
@@ -367,9 +359,9 @@ static void _r_send(mdnsd d, mdnsdr r, int delayed)
         return;
     }
 
-    if(r->tries < 4)
-    { // being published, make sure that happens soon
-        d->publish.tv_sec = d->now.tv_sec; d->publish.tv_usec = d->now.tv_usec;
+    if(r->announcements < 2)
+    { // A probe defense can be due before the second announcement.
+        r->announce_due = _tv_ms(d->now);
         return;
     }
     if(r->unique || delayed)
@@ -388,7 +380,7 @@ static void _r_send(mdnsd d, mdnsdr r, int delayed)
     _r_push(&d->a_pause,r);
 }
 
-void mdnsd_unicast_done(mdnsd d)
+static void mdnsd_unicast_done(mdnsd d)
 {
     struct unicast *u = d->uanswers;
     d->uanswers = u->next;
@@ -686,47 +678,56 @@ void _a_copy(jdns_list_t *dest, unsigned char *name, unsigned short type, unsign
     jdns_packet_resource_delete(r);
 }
 
-/*
-int _r_out(mdnsd d, struct message *m, mdnsdr *list)
-{ // copy a published record into an outgoing message
-    mdnsdr r; //, next;
-    int ret = 0;
-    while((r = *list) != 0 && message_packet_len(m) + _rr_len(&r->rr) < d->frame)
-    {
-        *list = r->list;
-        ret++;
-        if(r->unique)
-            message_an(m, r->rr.name, r->rr.type, (unsigned short)(d->class + 32768), r->rr.ttl);
-        else
-            message_an(m, r->rr.name, r->rr.type, (unsigned short)d->class, r->rr.ttl);
-        _a_copy(m, &r->rr);
-        if(r->rr.ttl == 0) _r_done(d,r);
-    }
-    return ret;
-}
-*/
-
-static void _multicast_answer(mdnsd d, jdns_packet_t *m, mdnsdr r)
+static int multicast_answers(mdnsd d, jdns_packet_t *m, mdnsdr list, int announcing)
 {
-    unsigned short class = r->unique ? d->class | 0x8000 : d->class;
-    _a_copy(m->answerRecords, r->rr.name, r->rr.type, class, r->rr.ttl, &r->rr);
-    r->multicast_ms = _tv_ms(d->now);
-}
-
-int _r_out(mdnsd d, jdns_packet_t *m, mdnsdr *list)
-{ // copy a published record into an outgoing message
-    mdnsdr r; //, next;
-    int ret = 0;
-    while((r = *list) != 0)
+    mdnsdr r;
+    int count = 0;
+    for(r = list; r; r = r->list)
     {
-        *list = r->list;
-        ret++;
-        _multicast_answer(d, m, r);
-        if(r->rr.ttl == 0) _r_done(d,r);
+        unsigned short class;
+        if(announcing && r->announce_due > _tv_ms(d->now))
+            continue;
+        class = r->unique ? d->class | 0x8000 : d->class;
+        _a_copy(m->answerRecords, r->rr.name, r->rr.type, class, r->rr.ttl, &r->rr);
+        ++count;
     }
-    return ret;
+    return count;
 }
 
+static void finish_multicast(mdnsd d, mdnsdr *link, int announcing, uint64_t sent)
+{
+    // d->now is the packet construction time. Only advance records that
+    // were due then, even if the callback crossed another record's deadline.
+    while(*link)
+    {
+        mdnsdr r = *link;
+        if(announcing && r->announce_due > _tv_ms(d->now))
+        {
+            link = &r->list;
+            continue;
+        }
+        if(announcing && r->announcements < 2)
+        {
+            // RFC 6762 sections 6 and 8.3: send two announcements a second
+            // apart. An intervening probe defense has a 250 ms exemption,
+            // but cannot substitute for the second regular announcement.
+            if(!r->announcements || sent - r->multicast_ms >= 1000)
+                ++r->announcements;
+            if(r->announcements < 2)
+            {
+                r->multicast_ms = sent;
+                r->announce_due = sent + 1000;
+                link = &r->list;
+                continue;
+            }
+        }
+        *link = r->list;
+        r->list = NULL;
+        r->multicast_ms = sent;
+        if(!r->rr.ttl)
+            _r_done(d, r);
+    }
+}
 
 mdnsd mdnsd_new(int qclass, int frame, int port, uint64_t (*time_now)(mdnsd d, void *arg), int (*rand_int)(mdnsd d, void *arg), void *arg)
 {
@@ -1026,9 +1027,16 @@ static void _send_answers(mdnsd d, const jdns_packet_t *m, const jdns_address_t 
         // A normal QU can refresh all peers when the last multicast was
         // at least a quarter TTL ago. A QU probe always needs a direct reply.
         if(!legacy && !(reply & REPLY_PROBE) &&
-           (!r->tries || elapsed >= (uint64_t)r->rr.ttl * 250))
+           (!r->announcements || elapsed >= (uint64_t)r->rr.ttl * 250))
             multicast = 1;
-        if(multicast && (!r->tries || elapsed >= ((reply & REPLY_PROBE) ? 250u : 1000u)))
+        if(multicast && (reply & REPLY_PROBE) && r->announcements && elapsed < 250)
+        {
+            // A QM probe still needs a defense at the earliest allowed time.
+            _r_unschedule(d, r);
+            r->announce_due = r->multicast_ms + 250;
+            _r_push(&d->a_publish, r);
+        }
+        else if(multicast && (!r->announcements || (reply & REPLY_PROBE) || elapsed >= 1000))
         {
             _r_send(d, r, !m);
             if(!(reply & REPLY_PROBE))
@@ -1390,7 +1398,7 @@ static int _q_out(mdnsd d, jdns_packet_t *m)
     return m->questions->count;
 }
 
-void mdnsd_query_result(mdnsd d, const jdns_packet_t *m, int sent)
+static void mdnsd_query_result(mdnsd d, const jdns_packet_t *m, int sent)
 {
     struct query *q;
     uint64_t now;
@@ -1468,7 +1476,7 @@ static int probe_out(mdnsd d, jdns_packet_t *m)
     return 0;
 }
 
-void mdnsd_probe_result(mdnsd d, const jdns_packet_t *m, int sent)
+static void mdnsd_probe_result(mdnsd d, const jdns_packet_t *m, int sent)
 {
     const jdns_packet_question_t *q = m->questions->item[0];
     char *name = (char *)q->qname->data;
@@ -1490,6 +1498,28 @@ void mdnsd_probe_result(mdnsd d, const jdns_packet_t *m, int sent)
             r->pubresult(-1, (char *)r->rr.name, r->rr.type, r->arg);
             mdnsd_done(d, r);
         }
+    }
+}
+
+void mdnsd_out_result(mdnsd d, const jdns_packet_t *packet, int unicast, int result)
+{
+    // Failed serialization drops that work to avoid retrying a packet that
+    // cannot be encoded. Blocked writes retain it without advancing clocks.
+    if(!packet->opts.qr && !packet->authorityRecords->count)
+        mdnsd_query_result(d, packet, result != MDNSD_WRITE_BLOCKED);
+    else if(result == MDNSD_WRITE_BLOCKED)
+        return;
+    else if(unicast)
+        mdnsd_unicast_done(d);
+    else if(!packet->opts.qr)
+        mdnsd_probe_result(d, packet, result == MDNSD_WRITE_SENT);
+    else
+    {
+        uint64_t sent = d->cb_time_now(d, d->cb_arg);
+        finish_multicast(d, &d->a_now, 0, sent);
+        finish_multicast(d, &d->a_publish, 1, sent);
+        if(_tv_ms(d->pause) <= _tv_ms(d->now))
+            finish_multicast(d, &d->a_pause, 0, sent);
     }
 }
 
@@ -1549,55 +1579,30 @@ int mdnsd_out(mdnsd d, jdns_packet_t **_m, jdns_address_t **addr, unsigned short
         mdnsd_unicast_done(d);
     }
 
-//printf("OUT: probing %X now %X pause %X publish %X\n",d->probing,d->a_now,d->a_pause,d->a_publish);
-
-    // accumulate any immediate responses
-    if(d->a_now) { ret += _r_out(d, m, &d->a_now); }
-
-    if(d->a_publish && _tvdiff(d->now,d->publish) <= 0)
-    { // check to see if it's time to send the publish retries (and unlink if done)
-        mdnsdr next, cur = d->a_publish, last = 0;
-        while(cur /*&& message_packet_len(m) + _rr_len(&cur->rr) < d->frame*/ )
-        {
-            next = cur->list;
-            ret++; cur->tries++;
-            _multicast_answer(d, m, cur);
-
-            if(cur->rr.ttl != 0 && cur->tries < 4)
-            {
-                last = cur;
-                cur = next;
-                continue;
-            }
-            if(d->a_publish == cur) d->a_publish = next;
-            if(last) last->list = next;
-            if(cur->rr.ttl == 0) _r_done(d,cur);
-            cur = next;
-        }
-        if(d->a_publish)
-        {
-            d->publish.tv_sec = d->now.tv_sec + 2;
-            d->publish.tv_usec = d->now.tv_usec;
-        }
-    }
-
-    // if we're in shutdown, we're done
-    if(d->shutdown)
+    ret += multicast_answers(d, m, d->a_now, 0);
+    ret += multicast_answers(d, m, d->a_publish, 1);
+    if(_tv_ms(d->pause) <= _tv_ms(d->now))
+        ret += multicast_answers(d, m, d->a_pause, 0);
+    if(ret || d->shutdown)
         goto end;
 
-    // check if a_pause is ready
-    if(d->a_pause && _tvdiff(d->now, d->pause) <= 0) ret += _r_out(d, m, &d->a_pause);
-
-    // now process questions
-    if(ret)
-        goto end;
     m->opts.qr = 0;
     m->opts.aa = 0;
 
-    if(d->probing && probe_out(d, m))
+    if(d->probing)
     {
-        ret = 1;
-        goto end;
+        if(probe_out(d, m))
+        {
+            ret = 1;
+            goto end;
+        }
+        // Closing the final probe window can make an announcement due now.
+        ret = multicast_answers(d, m, d->a_publish, 1);
+        if(ret)
+        {
+            m->opts.qr = m->opts.aa = 1;
+            goto end;
+        }
     }
 
     ret = _q_out(d, m);
@@ -1632,7 +1637,8 @@ struct mytimeval *mdnsd_sleep(mdnsd d, int writable)
         if(d->a_pause) wake = earlier(wake, _tv_ms(d->pause));
         for(r = d->probing; r; r = r->list)
             wake = earlier(wake, r->probe_due);
-        if(d->a_publish) wake = earlier(wake, _tv_ms(d->publish));
+        for(r = d->a_publish; r; r = r->list)
+            wake = earlier(wake, r->announce_due);
         for(q = d->qlist; q; q = q->list)
             wake = earlier(wake, _q_deadline(d, q));
     }

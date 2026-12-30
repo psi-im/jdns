@@ -236,42 +236,6 @@ int _multicast_query(jdns_session_t *s, const unsigned char *name, int qtype)
     return req_id;
 }
 
-static void clear_pending(jdns_session_t *s)
-{
-    jdns_packet_delete(s->mdns_pending);
-    jdns_address_delete(s->mdns_destination);
-    s->mdns_pending = 0;
-    s->mdns_destination = 0;
-}
-
-/* Discard an obsolete snapshot only when its contents are affected. A
- * blocked reply to an independent question can still be retried. */
-static void invalidate_pending(jdns_session_t *s, const unsigned char *name, int type)
-{
-    const jdns_packet_t *packet = s->mdns_pending;
-    int i;
-    if(!packet)
-        return;
-    for(i = 0; i < packet->questions->count; ++i)
-    {
-        const jdns_packet_question_t *q = packet->questions->item[i];
-        if(q->qtype == type && jdns_domain_cmp(q->qname->data, name))
-        {
-            clear_pending(s);
-            return;
-        }
-    }
-    for(i = 0; i < packet->answerRecords->count; ++i)
-    {
-        const jdns_packet_resource_t *rr = packet->answerRecords->item[i];
-        if(rr->qtype == type && jdns_domain_cmp(rr->qname->data, name))
-        {
-            clear_pending(s);
-            return;
-        }
-    }
-}
-
 void _multicast_cancel(jdns_session_t *s, int req_id)
 {
     int n;
@@ -358,10 +322,7 @@ void _multicast_pubresult(int result, char *name, int type, void *arg)
     }
 
     if(result == MDNSD_REPROBING)
-    {
         revoke_pending_success(s, pub);
-        invalidate_pending(s, pub->qname, pub->qtype);
-    }
     else if(result == 1)
         report_published(s, pub);
     else
@@ -377,7 +338,6 @@ void _multicast_pubresult(int result, char *name, int type, void *arg)
         event->status = result < 0 ? JDNS_STATUS_ERROR : JDNS_STATUS_CONFLICT;
         _append_event_and_hold_id(s, event);
 
-        invalidate_pending(s, pub->qname, pub->qtype);
         list_remove(s->published, pub);
     }
 }
@@ -648,7 +608,6 @@ void _multicast_update_publish(jdns_session_t *s, int id, const jdns_rr_t *sourc
         return;
     }
 
-    invalidate_pending(s, pub->qname, pub->qtype);
     r = pub->rec;
 
     // We still own a unique name: update it in place using cache-flush.
@@ -680,7 +639,6 @@ void _multicast_cancel_publish(jdns_session_t *s, int id)
         published_item_t *i = (published_item_t *)s->published->item[n];
         if(i->id == id)
         {
-            invalidate_pending(s, i->qname, i->qtype);
             mdnsd_done(s->mdns, i->rec);
             list_remove(s->published, i);
             break;
@@ -706,7 +664,6 @@ void _multicast_flush(jdns_session_t *s)
     }
 
     // start over with mdnsd
-    clear_pending(s);
     mdnsd_free(s->mdns);
     s->mdns = mdnsd_new(0x0001, 1000, s->port, _callback_time_now, _callback_rand_int, s);
 
@@ -746,67 +703,36 @@ int jdns_step_multicast(jdns_session_t *s)
     jdns_packet_t *packet;
 
     if(s->shutdown == 1)
-    {
-        clear_pending(s);
         mdnsd_shutdown(s->mdns);
-    }
 
     while(s->handle_writable)
     {
-        int unicast = 0;
-        // Only multicast responses are consumed at packet construction.
-        // The daemon keeps direct replies and questions until acceptance.
-        if(!s->mdns_pending)
-        {
-            jdns_address_t *addr;
-            unsigned short port;
-            if(!mdnsd_out(s->mdns, &packet, &addr, &port))
-                break;
-            if(!jdns_packet_export(packet, JDNS_UDP_MUL_OUT_MAX))
-            {
-                _debug_line(s, "outgoing packet export error, not sending");
-                if(addr)
-                    mdnsd_unicast_done(s->mdns);
-                else if(!packet->opts.qr && packet->authorityRecords->count)
-                    mdnsd_probe_result(s->mdns, packet, 0);
-                else if(!packet->opts.qr)
-                    mdnsd_query_result(s->mdns, packet, 1); // skip unencodable packet
-                jdns_address_delete(addr);
-                jdns_packet_delete(packet);
-                continue;
-            }
-            unicast = addr != NULL;
-            s->mdns_pending = packet;
-            s->mdns_destination = addr ? addr : jdns_address_copy(s->maddr);
-            s->mdns_port = addr ? port : s->port;
-        }
-
-        packet = s->mdns_pending;
-        _debug_line(s, "SEND %s:%d (size=%d)", s->mdns_destination->c_str, s->mdns_port, packet->raw_size);
-        _print_hexdump(s, packet->raw_data, packet->raw_size);
-        if(!s->datagram.transport_write(s, s->cb.app, s->handle, s->mdns_destination,
-                                        s->mdns_port, packet->raw_data, packet->raw_size))
-        {
-            // Rebuild unsent questions and proposals on wakeup. Their
-            // subscriptions, Known Answers and lifetimes may have changed.
-            if(unicast)
-                clear_pending(s);
-            else if(!packet->opts.qr)
-            {
-                if(!packet->authorityRecords->count)
-                    mdnsd_query_result(s->mdns, packet, 0);
-                clear_pending(s);
-            }
-            s->handle_writable = 0;
+        jdns_address_t *addr;
+        unsigned short port;
+        int result = MDNSD_WRITE_ERROR;
+        if(!mdnsd_out(s->mdns, &packet, &addr, &port))
             break;
+        if(jdns_packet_export(packet, JDNS_UDP_MUL_OUT_MAX))
+        {
+            const jdns_address_t *dest = addr ? addr : s->maddr;
+            if(!addr)
+                port = s->port;
+            _debug_line(s, "SEND %s:%d (size=%d)", dest->c_str, port, packet->raw_size);
+            _print_hexdump(s, packet->raw_data, packet->raw_size);
+            result = s->datagram.transport_write(s, s->cb.app, s->handle, dest, port,
+                                                  packet->raw_data, packet->raw_size)
+                ? MDNSD_WRITE_SENT : MDNSD_WRITE_BLOCKED;
         }
-        if(unicast)
-            mdnsd_unicast_done(s->mdns);
-        else if(!packet->opts.qr && packet->authorityRecords->count)
-            mdnsd_probe_result(s->mdns, packet, 1);
-        else if(!packet->opts.qr)
-            mdnsd_query_result(s->mdns, packet, 1);
-        clear_pending(s);
+        else
+            _debug_line(s, "outgoing packet export error, not sending");
+
+        // mdnsd keeps unsent work in its original queues. If writing blocks,
+        // regenerate the datagram with live registrations and TTLs on wakeup.
+        mdnsd_out_result(s->mdns, packet, addr != NULL, result);
+        jdns_address_delete(addr);
+        jdns_packet_delete(packet);
+        if(result == MDNSD_WRITE_BLOCKED)
+            s->handle_writable = 0;
     }
 
     if(s->shutdown == 1)
