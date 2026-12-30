@@ -652,7 +652,7 @@ query_t *query_new()
     q->cname_chain_count = 0;
     q->cname_parent = 0;
     q->cname_child = 0;
-    q->mul_known = 0;
+    q->mul_session = 0;
     return q;
 }
 
@@ -670,7 +670,6 @@ void query_delete(query_t *q)
     if(q->servers_failed)
         free(q->servers_failed);
     jdns_response_delete(q->nxdomain_aliases);
-    jdns_response_delete(q->mul_known);
     jdns_free(q);
 }
 
@@ -888,6 +887,7 @@ jdns_session_t *jdns_session_new(jdns_callbacks_t *callbacks)
         return 0;
     s = alloc_type(jdns_session_t);
     memcpy(&s->cb, callbacks, sizeof(jdns_callbacks_t));
+    s->mode = 0;
     s->async_unicast = 0;
     s->initialized = 0;
     s->shutdown = 0;
@@ -912,6 +912,9 @@ jdns_session_t *jdns_session_new(jdns_callbacks_t *callbacks)
     s->held_req_ids = 0;
 
     s->mdns = 0;
+    s->mdns_pending = 0;
+    s->mdns_destination = 0;
+    s->mdns_port = 0;
     s->published = list_new();
     s->maddr = 0;
 
@@ -943,6 +946,8 @@ void jdns_session_delete(jdns_session_t *s)
     if(s->held_req_ids)
         free(s->held_req_ids);
 
+    jdns_packet_delete(s->mdns_pending);
+    jdns_address_delete(s->mdns_destination);
     if(s->mdns)
         mdnsd_free(s->mdns);
 
@@ -1307,7 +1312,7 @@ int jdns_set_nameservers(jdns_session_t *s, const jdns_nameserverlist_t *nslist)
 
 void jdns_probe(jdns_session_t *s)
 {
-    if(s->mode != 1)
+    if(!s || !s->initialized || s->shutdown || s->mode != 1)
         return;
 
     _multicast_flush(s);
@@ -2324,7 +2329,7 @@ int _unicast_do_reads(jdns_session_t *s, int64_t now)
         int ret;
         jdns_packet_t *packet;
         jdns_address_t *addr;
-        int port;
+        int port = 0;
         query_t *q;
         name_server_t *ns;
 
@@ -2339,6 +2344,11 @@ int _unicast_do_reads(jdns_session_t *s, int64_t now)
             break;
         }
 
+        if(port <= 0 || port > 65535 || bufsize < 0 || bufsize > (int)sizeof(buf))
+        {
+            jdns_address_delete(addr);
+            continue;
+        }
         _debug_line(s, "RECV %s:%d (size=%d)", addr->c_str, port, bufsize);
         _print_hexdump(s, buf, bufsize);
 

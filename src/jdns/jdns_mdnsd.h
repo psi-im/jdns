@@ -26,11 +26,12 @@
 #define JDNS_MDNSD_H
 
 #include "jdns_p.h"
+#include <stdint.h>
 
 struct mytimeval
 {
-    unsigned long int tv_sec;   /* seconds */
-    unsigned long int tv_usec;  /* microseconds */
+    uint64_t tv_sec;   /* seconds */
+    uint64_t tv_usec;  /* microseconds */
 };
 
 typedef struct mdnsd_struct *mdnsd; // main daemon data
@@ -53,7 +54,7 @@ typedef struct mdnsda_struct
 // Global functions
 //
 // create a new mdns daemon for the given class of names (usually 1) and maximum frame size
-mdnsd mdnsd_new(int qclass, int frame, int port, int (*time_now)(mdnsd d, void *arg), int (*rand_int)(mdnsd d, void *arg), void *arg);
+mdnsd mdnsd_new(int qclass, int frame, int port, uint64_t (*time_now)(mdnsd d, void *arg), int (*rand_int)(mdnsd d, void *arg), void *arg);
 //
 // gracefully shutdown the daemon, use mdnsd_out() to get the last packets
 void mdnsd_shutdown(mdnsd d);
@@ -76,12 +77,15 @@ void mdnsd_in(mdnsd d, const jdns_packet_t *m, const jdns_response_t *resp, cons
 int mdnsd_out(mdnsd d, jdns_packet_t **m, jdns_address_t **addr, unsigned short int *port);
 //
 // returns the max wait-time until mdnsd_out() needs to be called again
-struct mytimeval *mdnsd_sleep(mdnsd d);
+struct mytimeval *mdnsd_sleep(mdnsd d, int writable);
 //
 ////////////
 
 ///////////
 // Q/A functions
+//
+// expire stale records before adding a client to an existing subscription
+void mdnsd_expire(mdnsd d);
 //
 // register a new query
 //   answer(record, arg) is called whenever one is found/changes/expires (immediate or anytime after, mdnsda valid until ->ttl==0)

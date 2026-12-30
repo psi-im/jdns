@@ -84,8 +84,8 @@ typedef struct query
     struct query *cname_parent;
     struct query *cname_child;
 
-    // accumulates known multicast records to prevent duplicates
-    jdns_response_t *mul_known;
+    // Borrowed by the mdnsd callback while this subscription is registered.
+    jdns_session_t *mul_session;
 } query_t;
 
 typedef struct event
@@ -136,6 +136,10 @@ struct jdns_session
 
     // mdns
     mdnsd mdns;
+    // At most one exported datagram can be waiting for writability.
+    jdns_packet_t *mdns_pending;
+    jdns_address_t *mdns_destination;
+    int mdns_port;
     list_t *published;
     jdns_address_t *maddr;
 };
@@ -173,7 +177,7 @@ void query_remove_req_id(query_t *q, int req_id);
 published_item_t *published_item_new();
 
 /* mDNS entry points, isolated from the unicast resolver implementation. */
-int _callback_time_now(mdnsd d, void *arg);
+uint64_t _callback_time_now(mdnsd d, void *arg);
 int _callback_rand_int(mdnsd d, void *arg);
 int _multicast_query(jdns_session_t *s, const unsigned char *name, int qtype);
 void _multicast_cancel(jdns_session_t *s, int req_id);
