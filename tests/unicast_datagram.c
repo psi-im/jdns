@@ -291,6 +291,69 @@ static void expect_status(jdns_session_t *s, int id, int status)
     assert(!jdns_next_event(s));
 }
 
+static jdns_session_t *pending_denial(Network *net, int *id, int minimum)
+{
+    // SOA for local. with a 60 second TTL. The owner and both RDATA
+    // names refer to the second label of the test.local. question.
+    unsigned char soa[36] = {
+        0xc0, 17, 0, 6, 0, 1, 0, 0, 0, 60, 0, 24, 0xc0, 17, 0xc0, 17
+    };
+    jdns_session_t *s = start(net, 0, id);
+    soa[35] = (unsigned char)minimum;
+    net->reply[3] = 0x83;
+    net->reply[7] = 0;
+    net->reply[9] = 1;
+    memcpy(net->reply + net->query_length, soa, sizeof(soa));
+    net->length = net->query_length + (int)sizeof(soa);
+    deliver(s, net, -1);
+    net->now = 810;
+    jdns_step(s);
+    assert(net->sends == 2 && net->source == 0xc0000202 && !jdns_next_event(s));
+    return s;
+}
+
+static void check_denial_timeout(int minimum, int remove_first)
+{
+    Network net = {0};
+    int id, sends;
+    jdns_session_t *s = pending_denial(&net, &id, minimum);
+    if(remove_first)
+        configure(s, 0, 1);
+    while(net.now < 12000) {
+        net.now += 1500;
+        jdns_step(s);
+    }
+    expect_status(s, id, remove_first ? JDNS_STATUS_TIMEOUT : JDNS_STATUS_NXDOMAIN);
+    sends = net.sends;
+    if(!remove_first && minimum * 1000 > net.now) {
+        // Time waiting for other servers counts towards the negative TTL.
+        net.now = minimum * 1000 - 1;
+        id = jdns_query(s, (const unsigned char *)"test.local.", JDNS_RTYPE_AAAA);
+        jdns_step(s);
+        expect_status(s, id, JDNS_STATUS_NXDOMAIN);
+        assert(net.sends == sends);
+        ++net.now;
+    }
+    id = jdns_query(s, (const unsigned char *)"test.local.", JDNS_RTYPE_AAAA);
+    jdns_step(s);
+    assert(net.sends == sends + 1 && !jdns_next_event(s));
+    jdns_cancel_query(s, id);
+    jdns_session_delete(s);
+}
+
+static void check_denial_overridden(void)
+{
+    Network net = {0};
+    int id;
+    jdns_session_t *s = pending_denial(&net, &id, 20);
+    deliver(s, &net, id);
+    id = jdns_query(s, (const unsigned char *)"test.local.", JDNS_RTYPE_A);
+    jdns_step(s);
+    expect_status(s, id, JDNS_STATUS_SUCCESS);
+    assert(net.sends == 2);
+    jdns_session_delete(s);
+}
+
 static void truncated(jdns_session_t *s, Network *net)
 {
     net->reply[2] |= 2;
@@ -499,6 +562,10 @@ static void check_large_tcp_response(void)
 int main(void)
 {
     int kind;
+    check_denial_timeout(20, 0);
+    check_denial_timeout(5, 0);
+    check_denial_timeout(20, 1);
+    check_denial_overridden();
     check_tcp_success();
     check_udp_during_tcp(0);
     check_udp_during_tcp(1);

@@ -73,6 +73,7 @@ typedef struct query
 
     // flag to indicate if we've received nxdomain as an error so far
     int nxdomain;
+    int nxdomain_server_id; // -1 for native async or no pending denial
     int64_t nxdomain_received; // milliseconds
     int nxdomain_ttl; // seconds, zero when the denial is not cacheable
     jdns_response_t *nxdomain_aliases; // pending until all servers fail

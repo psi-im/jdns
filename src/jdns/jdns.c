@@ -648,6 +648,7 @@ query_t *query_new()
     q->servers_failed_count = 0;
     q->servers_failed = 0;
     q->nxdomain = 0;
+    q->nxdomain_server_id = -1;
     q->nxdomain_received = 0;
     q->nxdomain_ttl = 0;
     q->nxdomain_aliases = 0;
@@ -744,6 +745,14 @@ void query_add_server_failed(query_t *q, int ns_id)
 void query_name_server_gone(query_t *q, int ns_id)
 {
     int pos;
+
+    if(q->nxdomain_server_id == ns_id)
+    {
+        q->nxdomain = 0;
+        q->nxdomain_server_id = -1;
+        jdns_response_delete(q->nxdomain_aliases);
+        q->nxdomain_aliases = 0;
+    }
 
     pos = _intarray_indexOf(q->servers_sent, q->servers_sent_count, ns_id);
     if(pos != -1)
@@ -2128,7 +2137,8 @@ int _unicast_do_writes(jdns_session_t *s, int64_t now)
 
         if(giveup)
         {
-            finish_query_error(s, q, JDNS_STATUS_TIMEOUT);
+            // Exhaustion of retries also settles an earlier NXDOMAIN.
+            server_failure(s, q, 0, now, JDNS_STATUS_TIMEOUT);
             --n; // adjust position
             continue;
         }
@@ -2609,7 +2619,8 @@ error:
     return 0;
 }
 
-static jdns_response_t *unicast_answer(jdns_session_t *s, const jdns_packet_t *packet, query_t *q, int64_t now)
+static jdns_response_t *unicast_answer(jdns_session_t *s, const jdns_packet_t *packet, query_t *q,
+                                       const name_server_t *ns, int64_t now)
 {
     const unsigned char *name = q->qname;
     jdns_response_t *aliases[JDNS_CNAME_MAX];
@@ -2620,6 +2631,7 @@ static jdns_response_t *unicast_answer(jdns_session_t *s, const jdns_packet_t *p
         // Do not commit any part of this denial until other servers have
         // had a chance to return a positive response.
         q->nxdomain = 1;
+        q->nxdomain_server_id = ns ? ns->id : -1;
         q->nxdomain_received = now;
         q->nxdomain_ttl = 0;
         jdns_response_delete(q->nxdomain_aliases);
@@ -2705,7 +2717,7 @@ void _process_message(jdns_session_t *s, jdns_packet_t *packet, int64_t now, que
     // happen to fit. Never pass its contents to the answer or cache paths.
     if(!packet->opts.tc && (packet->opts.rcode == 0 || packet->opts.rcode == 3))
     {
-        r = unicast_answer(s, packet, q, now);
+        r = unicast_answer(s, packet, q, ns, now);
         if(r)
         {
             append_supplementary(packet, r, 0xffff);
