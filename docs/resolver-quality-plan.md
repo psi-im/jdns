@@ -40,22 +40,25 @@ Use a private implementation for additional clock, cache and endpoint state.
 ## Implementation and validation record
 
 The changes are split for review. Apply #45 before #48, then #49.
+Apply #50 and #51 in either order after #49.
 The address parser in #47 and the CI change in #46 are independent.
 
 | Work | Implementation | Regression checks |
 | --- | --- | --- |
 | 1 | #45, #47, #48 | Wire labels, declared sections, IPv4/IPv6, canonical names, wrong questions, unsent and removed endpoints, legacy mDNS |
-| 2 | #48 | Whole RRsets, remaining TTL, alias chains, SOA scope, negative expiry, supplementary data isolation and TC retry |
+| 2 | #48, #50 | Whole RRsets, remaining TTL, alias chains, SOA scope, negative expiry, supplementary data isolation, UDP truncation, fragmented TCP frames, timeout, cancellation and failover |
 | 3 | #48, #49 | Both 32-bit tick crossings, long idle, long TTL, bounded cache, refresh, rescue and expiry |
-| 4 | #48, #49 | Exact and ANY subscriptions, re-probe, cancellations, blocked writes, QU/QM, legacy SRV, IPv4/IPv6 and known answers |
+| 4 | #48, #49, #51 | Exact and ANY subscriptions, simultaneous probes, compressed targets, re-probe, cancellations, blocked writes, QU/QM, legacy SRV, IPv4/IPv6 and multi-packet Known Answers |
 | 5 | #46 and per-PR CI | Static/shared CTest, Qt transport tests, sanitizers and installed C API comparison |
 | 6 | Deferred | Version, release and Iris update require separate approval |
 
 On Linux, the combined sources were tested in Debug and Release with static
-and shared libraries. Against baseline 58a1c6a, the installed C headers
-match after ignoring comments and whitespace. All 92 declared public C
-functions remain exported with SONAME `libjdns.so.3`. Some internal symbols
-visible in ELF changed. Only declarations in installed headers are public.
+and shared libraries. Against baseline 58a1c6a, all 92 existing public C
+functions remain exported with SONAME `libjdns.so.3`. The installed C headers
+add a separate callback table and one function, `jdns_set_tcp_fallback`.
+Existing structures and signatures are unchanged. Three test programs built
+against the old SDK also passed with the new shared library. Some internal
+symbols visible in ELF changed. Only declarations in installed headers are public.
 The local sandbox restricts loopback sockets and LeakSanitizer. Use the
 GitHub Actions Qt 5/6 and Clang sanitizer jobs for those checks.
 
@@ -66,13 +69,25 @@ GitHub Actions Qt 5/6 and Clang sanitizer jobs for those checks.
   assumed immediate removal should allow for this delay.
 - A 60-second unicast record read after 30 seconds reports 30 seconds.
   NXDOMAIN without a usable SOA does not seed the cache.
-- A native transport must finish any stream retry before returning a
-  complete packet. A datagram session can try another configured server
-  on TC. It has no stream callback.
+- QJDns automatically retries a matching truncated unicast UDP reply over
+  TCP at the same address and port. A C datagram client can register
+  `jdns_tcp_callbacks_t` with `jdns_set_tcp_fallback` after initialization
+  and before starting queries. The transport handles stream framing and
+  reports an unframed reply via `jdns_async_complete` or a failure via
+  `jdns_async_fail`. Each session allows 32 concurrent attempts with a
+  five-second deadline per attempt. Without callbacks or after failure,
+  the resolver can try another configured server. Native asynchronous
+  transports continue to handle their own stream retries.
 - The public clock still returns an int. Active timers require a sample
   at least once per full 32-bit millisecond period.
-- Full simultaneous-probe tie-breaking and reassembly of incoming
-  multi-packet Known-Answer lists remain separate protocol work.
+- Simultaneous probes compare sorted tentative records for the same owner,
+  using expanded RDATA. The losing responder waits one second before
+  retrying. Equal sets can coexist.
+- A truncated mDNS query defers the multicast reply for 400–500 ms after
+  the last TC fragment. Track matching local publications for up to 64
+  pending lists per session and four per source. A questionless continuation
+  applies to the most recent open list from that source. Independent senders
+  sharing an IP address can therefore be ambiguous.
 
 ## Local verification
 
@@ -91,5 +106,6 @@ Protocol references include [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035),
 [RFC 2308](https://www.rfc-editor.org/rfc/rfc2308),
 [RFC 4343](https://www.rfc-editor.org/rfc/rfc4343),
 [RFC 5452](https://www.rfc-editor.org/rfc/rfc5452),
-[RFC 6762](https://www.rfc-editor.org/rfc/rfc6762) and
-[RFC 6891](https://www.rfc-editor.org/rfc/rfc6891).
+[RFC 6762](https://www.rfc-editor.org/rfc/rfc6762),
+[RFC 6891](https://www.rfc-editor.org/rfc/rfc6891) and
+[RFC 7766](https://www.rfc-editor.org/rfc/rfc7766).
