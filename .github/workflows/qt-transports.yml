@@ -26,13 +26,14 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DBUILD_SHARED_LIBS=OFF -DJDNS_BUILD_TESTS=ON -DBUILD_JDNS_TOOL=OFF \
             -DBUILD_QJDNS=ON -DJDNS_QT_MAJOR_VERSION=5
-          cmake --build build --parallel 3 --target qjdns-transport-test
+          cmake --build build --parallel 3 --target qjdns-transport-test qjdns-push-test
       - name: Exercise TLS cancellation, teardown and certificate validation
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
           JDNS_REQUIRE_TLS_TEST: 1
         run: |
+          build/bin/qjdns-push-test
           build/bin/qjdns-transport-test tlsDriverInjection tlsReuseBeforeDispatch \
             tlsCancelDuringFactory tlsDestructionDuringAbort tlsHandshakeFailures \
             tlsCertificateNames tlsLoopback

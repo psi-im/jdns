@@ -6,6 +6,7 @@
 #include <qjdns.h>
 #include <qjdns_tcptransport.h>
 #include <qjdns_tlstransport.h>
+#include <qjdnspush.h>
 #ifdef JDNS_TEST_QCA_DRIVER
 #include "qca_tls_driver.h"
 #endif
@@ -188,6 +189,7 @@ public:
     QSslKey key;
     QString error;
     bool disconnected = false;
+    int subscriptions = 0;
     QByteArray received;
 
     void incomingConnection(qintptr descriptor) override
@@ -202,6 +204,33 @@ public:
             if(received.size() < 2 || received.size() < get16(received, 0) + 2)
                 return;
             QVERIFY(received.size() >= 14);
+            if((quint8(received[4]) & 0x78) == 0x30) {
+                while(received.size() >= 2 && received.size() >= get16(received, 0) + 2) {
+                    const auto data = received.mid(2, get16(received, 0));
+                    received.remove(0, data.size() + 2);
+                    QVERIFY(data.size() >= 16);
+                    const auto type = get16(data, 12);
+                    if(type == 66)
+                        continue;
+                    QByteArray ack = type == 1 ? data : data.left(12);
+                    ack[2] = char(0xb0);
+                    QByteArray out;
+                    put16(&out, quint16(ack.size()));
+                    out += ack;
+                    if(type == 64) {
+                        ++subscriptions;
+                        QCOMPARE(data.mid(16), QByteArray::fromHex("036f6e6504746573740000010001"));
+                        // Two independent notifications, one per frame, in a single TLS write.
+                        auto change = QByteArray::fromHex("002800003000000000000000000000410018"
+                                                          "036f6e6504746573740000010001000000000004c0000201");
+                        out += change;
+                        change.replace(32, 4, QByteArray::fromHex("ffffffff"));
+                        out += change;
+                    }
+                    socket->write(out);
+                }
+                return;
+            }
             const auto answer = srvAnswer(received.mid(2));
             QByteArray frame;
             put16(&frame, quint16(answer.size()));
@@ -1015,7 +1044,7 @@ private slots:
             QSslConfiguration original = QSslConfiguration::defaultConfiguration();
             ~Restore() { QSslConfiguration::setDefaultConfiguration(original); }
         } restore;
-        for(int i = 0; i < 3; ++i) {
+        for(int i = 0; i < 4; ++i) {
             auto config = restore.original;
             if(i > 0)
                 config.setCaCertificates(roots);
@@ -1024,7 +1053,7 @@ private slots:
             server.cert = certs.first();
             server.key = key;
             QVERIFY(server.listen(QHostAddress::LocalHost));
-            QJDnsTlsTransport::DriverFactory factory;
+            QJDnsPush::DriverFactory factory;
 #ifdef JDNS_TEST_QCA_DRIVER
             factory = [&](QObject *parent) {
                 QCA::CertificateCollection trust;
@@ -1033,6 +1062,23 @@ private slots:
                 return new QcaTlsDriver(parent, trust);
             };
 #endif
+            if(i == 3) {
+                QJDnsPush push("127.0.0.1", server.serverPort(), QNetworkProxy(QNetworkProxy::NoProxy),
+                               "resolver.invalid", factory);
+                QList<QJDnsPush::Operation> operations;
+                connect(&push, &QJDnsPush::updated, this, [&](int, const QJDnsPush::Changes &batch) {
+                    for(const auto &change : batch)
+                        operations.append(change.operation);
+                });
+                int id = push.subscribe("one.test.", QJDns::A);
+                QVERIFY(id > 0);
+                QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 2, 5000);
+                QCOMPARE(operations.at(0), QJDnsPush::Add);
+                QCOMPARE(operations.at(1), QJDnsPush::Remove);
+                QCOMPARE(server.subscriptions, 1);
+                push.unsubscribe(id);
+                continue;
+            }
             auto *transport = new QJDnsTlsTransport("127.0.0.1", server.serverPort(),
                 QNetworkProxy(QNetworkProxy::NoProxy), i == 1 ? "wrong.invalid" : "resolver.invalid", factory);
             QString diagnostic;

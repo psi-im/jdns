@@ -6,14 +6,15 @@
 
 #include <qjdns_tlstransport.h>
 #include <QTcpSocket>
+#include <QTimer>
 #include <QHostAddress>
 #include <QtCrypto>
 
-class QcaTlsDriver final : public QJDnsTlsDriver
+class QcaTlsDriver final : public QJDnsTlsStreamDriver
 {
 public:
     explicit QcaTlsDriver(QObject *parent, const QCA::CertificateCollection &roots = QCA::systemStore())
-        : QJDnsTlsDriver(parent)
+        : QJDnsTlsStreamDriver(parent)
     {
         tls.setTrustedCertificates(roots);
     }
@@ -33,6 +34,10 @@ public:
             // Let TLS closed/error or the request deadline handle remote EOF.
             if(error != QAbstractSocket::RemoteHostClosedError)
                 emit failed(socket.errorString());
+        });
+        connect(&socket, &QTcpSocket::disconnected, this, [this]() {
+            // Allow queued provider output to drain, even on a bare FIN.
+            QTimer::singleShot(250, this, [this]() { emit failed(QStringLiteral("TCP closed")); });
         });
         connect(&tls, &QCA::TLS::readyReadOutgoing, this, [this]() {
             const auto data = tls.readOutgoing();
@@ -57,6 +62,14 @@ public:
     }
 
     void writePlain(const QByteArray &data) override { tls.write(data); }
+
+    void shutdown() override
+    {
+        connect(&tls, &QCA::TLS::closed, &socket, &QTcpSocket::disconnectFromHost);
+        connect(&socket, &QTcpSocket::disconnected, this, &QObject::deleteLater);
+        QTimer::singleShot(5000, this, &QObject::deleteLater);
+        tls.close();
+    }
 
     void abort() override
     {

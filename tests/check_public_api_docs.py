@@ -11,6 +11,15 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = {
+    "include/jdns/jdns_push.h": [
+        "jdns_push_new", "jdns_push_delete", "jdns_push_event_delete", "jdns_push_step",
+        "jdns_push_receive", "jdns_push_name", "jdns_push_subscribe", "jdns_push_unsubscribe",
+        "jdns_push_reconfirm", "jdns_push_matches",
+    ],
+    "include/jdns/qjdnspush.h": [
+        "QJDnsPush", "~QJDnsPush", "enableDiscovery", "subscribe", "unsubscribe",
+        "reconfirm", "subscribed", "updated", "reset", "failed",
+    ],
     "include/jdns/qjdnsmulticast.h": [
         "create", "~QJDnsMulticast", "networkInterface", "addresses", "serviceName", "instanceName",
         "subscribe", "publish", "unpublish", "shutdown", "shutdownFinished",
@@ -34,7 +43,7 @@ PUBLIC = {
         "queryRequested", "requestCancelled",
     ],
     "include/jdns/qjdns_tlstransport.h": [
-        "QJDnsTlsTransport", "start", "writePlain", "abort", "matchesDnsName", "authenticated", "plaintext", "failed",
+        "QJDnsTlsTransport", "start", "writePlain", "abort", "matchesDnsName", "shutdown", "authenticated", "plaintext", "failed",
     ],
     "include/jdns/qjdns_tcptransport.h": [
         "QJDnsTcpTransport", "~QJDnsTcpTransport", "setTimeout",

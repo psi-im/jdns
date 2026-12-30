@@ -59,6 +59,17 @@ signals:
     void failed(const QString &message);
 };
 
+/** Persistent connections additionally need orderly TLS shutdown. */
+class JDNS_EXPORT QJDnsTlsStreamDriver : public QJDnsTlsDriver
+{
+public:
+    using QJDnsTlsDriver::QJDnsTlsDriver;
+    /** @brief Drain pending writes, send close_notify and close TCP. The
+     * transport detaches the driver before calling this method. Arrange
+     * deleteLater() on completion and bound the shutdown wait. */
+    virtual void shutdown() = 0;
+};
+
 /** Strict DNS over TLS. Each request uses a fresh connection and driver. */
 class JDNS_EXPORT QJDnsTlsTransport final : public QJDnsTcpTransport
 {

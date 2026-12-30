@@ -22,6 +22,7 @@
  */
 
 #include "jdns_p.h"
+#include <stdint.h>
 
 #include "jdns_packet.h"
 
@@ -1166,7 +1167,7 @@ jdns_rr_t *jdns_rr_from_resource(const jdns_packet_resource_t *pr, const jdns_pa
         case JDNS_RTYPE_A:
         {
             jdns_address_t *addr;
-            unsigned long int ip;
+            uint32_t ip;
             if(pr->rdlength != 4)
                 break;
             memcpy(&ip, pr->rdata, 4);

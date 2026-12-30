@@ -12,6 +12,7 @@
 #include <QHash>
 #include <QPointer>
 #include <QUrl>
+#include <QTimer>
 #include <memory>
 #ifndef QT_NO_SSL
 #include <QSslSocket>
@@ -42,10 +43,10 @@ void connectSocketError(QAbstractSocket *socket, QObject *context, Handler handl
 }
 
 #ifndef QT_NO_SSL
-class QtTlsDriver final : public QJDnsTlsDriver
+class QtTlsDriver final : public QJDnsTlsStreamDriver
 {
 public:
-    using QJDnsTlsDriver::QJDnsTlsDriver;
+    using QJDnsTlsStreamDriver::QJDnsTlsStreamDriver;
 
     void start(const QString &server, quint16 port, const QString &peerName, const QNetworkProxy &proxy) override
     {
@@ -86,6 +87,14 @@ public:
             emit failed(QStringLiteral("Could not queue DNS-over-TLS request"));
     }
 
+    void shutdown() override
+    {
+        socket.disconnect(this);
+        connect(&socket, &QSslSocket::disconnected, this, &QObject::deleteLater);
+        QTimer::singleShot(5000, this, &QObject::deleteLater);
+        socket.disconnectFromHost();
+    }
+
     void abort() override
     {
         socket.disconnect(this);
@@ -97,7 +106,9 @@ private:
 };
 #endif
 
-QJDnsTlsDriver *qtTlsDriver(QObject *parent)
+}
+
+QJDnsTlsStreamDriver *qjdnsQtTlsDriver(QObject *parent)
 {
 #ifndef QT_NO_SSL
     if(QSslSocket::supportsSsl())
@@ -106,7 +117,6 @@ QJDnsTlsDriver *qtTlsDriver(QObject *parent)
     Q_UNUSED(parent);
 #endif
     return nullptr;
-}
 }
 
 bool QJDnsTlsDriver::matchesDnsName(const QString &peerName, const QStringList &names)
@@ -163,7 +173,7 @@ QJDnsTlsTransport::QJDnsTlsTransport(const QString &server, quint16 port, const 
     : QJDnsTcpTransport(server, port, proxy, parent)
 {
     d->peerName = peerName.isEmpty() ? server : peerName;
-    d->driverFactory = std::make_shared<DriverFactory>(factory ? std::move(factory) : qtTlsDriver);
+    d->driverFactory = std::make_shared<DriverFactory>(factory ? std::move(factory) : qjdnsQtTlsDriver);
 }
 
 QJDnsTcpTransport::~QJDnsTcpTransport()

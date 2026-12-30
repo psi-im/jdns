@@ -34,6 +34,9 @@
 class QJDnsDatagramTransport;
 class QJDnsQueryTransport;
 class QJDnsTcpStream;
+class QJDnsTlsStreamDriver;
+QJDnsTlsStreamDriver *qjdnsQtTlsDriver(QObject *parent);
+QJDns::Record qjdnsImportRecord(const jdns_rr_t *record);
 class QTimer;
 
 class SafeTimer : public QObject
