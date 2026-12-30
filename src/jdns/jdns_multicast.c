@@ -476,45 +476,78 @@ static void report_published(jdns_session_t *s, published_item_t *pub)
     _append_event(s, event);
 }
 
-static int valid_publication(const jdns_rr_t *rr)
+// Use the same presentation as imported names for hashing, owner and
+// target comparisons. Do not change the caller's record or raw RDATA.
+static int normalize_name(unsigned char **name)
 {
-    // A zero TTL is reserved for withdrawal. Sending one would free the
-    // daemon's record while its publication ID was still active.
-    return rr->ttl > 0 && rr->type != JDNS_RTYPE_ANY && jdns_rr_verify(rr);
+    jdns_string_t *normalized;
+    if(!strchr((const char *)*name, '\\'))
+        return 1;
+    normalized = jdns_packet_query_name(*name);
+    if(!normalized)
+        return 0;
+    jdns_free(*name);
+    *name = normalized->data;
+    normalized->data = NULL;
+    jdns_string_delete(normalized);
+    return 1;
 }
 
-int _multicast_publish(jdns_session_t *s, int mode, const jdns_rr_t *rr)
+static jdns_rr_t *copy_publication(const jdns_rr_t *source)
 {
-    mdnsdr r;
-    published_item_t *pub;
-    int next_id;
-    jdns_event_t *event;
+    jdns_rr_t *rr;
+    unsigned char **target = NULL;
+
+    // A zero TTL is reserved for withdrawal. Sending one would free the
+    // daemon's record while its publication ID was still active.
+    if(source->ttl <= 0 || source->type == JDNS_RTYPE_ANY || !jdns_rr_verify(source))
+        return NULL;
+    rr = jdns_rr_copy(source);
+    if(rr->haveKnown)
+    {
+        if(rr->type == JDNS_RTYPE_SRV || rr->type == JDNS_RTYPE_MX)
+            target = &rr->data.server->name;
+        else if(rr->type == JDNS_RTYPE_PTR || rr->type == JDNS_RTYPE_NS || rr->type == JDNS_RTYPE_CNAME)
+            target = &rr->data.name;
+    }
+    if(!normalize_name(&rr->owner) || (target && !normalize_name(target)))
+    {
+        jdns_rr_delete(rr);
+        return NULL;
+    }
+    return rr;
+}
+
+static int duplicate_publication(jdns_session_t *s, int mode, const jdns_rr_t *rr, const published_item_t *except)
+{
     int n;
-
-    r = 0;
-    next_id = get_next_req_id(s);
-
-    if((mode != JDNS_PUBLISH_SHARED && mode != JDNS_PUBLISH_UNIQUE) || !valid_publication(rr))
-        goto error;
-
-    // see if we have an item with this name+type combination already
-    pub = 0;
     for(n = 0; n < s->published->count; ++n)
     {
         published_item_t *i = (published_item_t *)s->published->item[n];
-        if(i->qtype == rr->type && jdns_domain_cmp(i->qname, rr->owner))
-        {
-            // DNS-SD browses one shared PTR RRset containing several service
-            // instances. Distinct targets need independent publication IDs.
-            if(mode == JDNS_PUBLISH_SHARED && i->mode == JDNS_PUBLISH_SHARED
-               && rr->type == JDNS_RTYPE_PTR && rr->haveKnown && i->rr->haveKnown
-               && !jdns_domain_cmp(i->rr->data.name, rr->data.name))
-                continue;
-            pub = i;
-            break;
-        }
+        if(i == except || i->qtype != rr->type || !jdns_domain_cmp(i->qname, rr->owner))
+            continue;
+        // Distinct service instances may share a DNS-SD PTR owner.
+        if(mode == JDNS_PUBLISH_SHARED && i->mode == JDNS_PUBLISH_SHARED
+           && rr->type == JDNS_RTYPE_PTR && rr->haveKnown && i->rr->haveKnown
+           && !jdns_domain_cmp(i->rr->data.name, rr->data.name))
+            continue;
+        return 1;
     }
-    if(pub)
+    return 0;
+}
+
+int _multicast_publish(jdns_session_t *s, int mode, const jdns_rr_t *source)
+{
+    mdnsdr r = NULL;
+    published_item_t *pub;
+    int next_id = get_next_req_id(s);
+    jdns_event_t *event;
+    jdns_rr_t *rr = NULL;
+
+    if(mode != JDNS_PUBLISH_SHARED && mode != JDNS_PUBLISH_UNIQUE)
+        goto error;
+    rr = copy_publication(source);
+    if(!rr || duplicate_publication(s, mode, rr, NULL))
         goto error;
 
     if(mode == JDNS_PUBLISH_UNIQUE)
@@ -531,7 +564,7 @@ int _multicast_publish(jdns_session_t *s, int mode, const jdns_rr_t *rr)
     pub->qname = _ustrdup(rr->owner);
     pub->qtype = rr->type;
     pub->rec = r;
-    pub->rr = jdns_rr_copy(rr);
+    pub->rr = rr;
     list_insert(s->published, pub, -1);
 
     // mdnsd doesn't report publish events for shared, so do that here
@@ -541,6 +574,7 @@ int _multicast_publish(jdns_session_t *s, int mode, const jdns_rr_t *rr)
     return pub->id;
 
 error:
+    jdns_rr_delete(rr);
     _debug_line(s, "attempt to publish record, malformed, unsupported, or duplicate type");
 
     if(r)
@@ -559,8 +593,9 @@ error:
     return next_id;
 }
 
-void _multicast_update_publish(jdns_session_t *s, int id, const jdns_rr_t *rr)
+void _multicast_update_publish(jdns_session_t *s, int id, const jdns_rr_t *source)
 {
+    jdns_rr_t *rr;
     mdnsdr r;
     published_item_t *pub;
     int n;
@@ -579,8 +614,13 @@ void _multicast_update_publish(jdns_session_t *s, int id, const jdns_rr_t *rr)
         return;
 
     // An update cannot change the identity of the published RRset.
-    if(!valid_publication(rr) || rr->type != pub->qtype || !jdns_domain_cmp(rr->owner, pub->qname))
+    rr = copy_publication(source);
+    if(!rr || rr->type != pub->qtype || !jdns_domain_cmp(rr->owner, pub->qname)
+       || duplicate_publication(s, pub->mode, rr, pub))
+    {
+        jdns_rr_delete(rr);
         return;
+    }
 
     invalidate_pending(s, pub->qname, pub->qtype);
     r = pub->rec;
@@ -598,11 +638,12 @@ void _multicast_update_publish(jdns_session_t *s, int id, const jdns_rr_t *rr)
 
     if(!_publish_applyrr(s, r, rr))
     {
+        jdns_rr_delete(rr);
         _debug_line(s, "attempt to update_publish an unsupported type");
         return;
     }
     jdns_rr_delete(pub->rr);
-    pub->rr = jdns_rr_copy(rr); // interface refreshes must retain the new value
+    pub->rr = rr; // interface refreshes must retain the new value
 }
 
 void _multicast_cancel_publish(jdns_session_t *s, int id)

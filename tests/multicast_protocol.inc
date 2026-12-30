@@ -139,6 +139,58 @@ static void question_routing(void)
     jdns_session_delete(s);
 }
 
+static void escaped_publication(void)
+{
+    static const unsigned char owner[] = "_d\\101mo._tcp.local.";
+    static const unsigned char target[] = "s\\097mple._demo._tcp.local.";
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_rr_t *rr = new_ptr_record();
+    int id, duplicate;
+    jdns_rr_set_owner(rr, owner);
+    jdns_rr_set_PTR(rr, target);
+    id = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    consume_event(s, JDNS_EVENT_PUBLISH, id, JDNS_STATUS_SUCCESS);
+    assert(!strcmp((const char *)rr->owner, (const char *)owner));
+    assert(!strcmp((const char *)rr->data.name, (const char *)target));
+    pump(s, &f, 30);
+    make_question(&f, JDNS_RTYPE_PTR, 1);
+    exchange(s, &f, 1);
+    check_answer(&f, 0xe00000fb, 5353, 1);
+    pump(s, &f, 5);
+    make_question(&f, JDNS_RTYPE_PTR, 1);
+    add_ptr_answer(&f, 120, 0);
+    exchange(s, &f, 0);
+
+    jdns_rr_delete(rr);
+    rr = new_ptr_record();
+    duplicate = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    consume_event(s, JDNS_EVENT_PUBLISH, duplicate, JDNS_STATUS_ERROR);
+    jdns_rr_set_PTR(rr, (const unsigned char *)"oth\\101r._demo._tcp.local.");
+    jdns_update_publish(s, id, rr);
+    jdns_probe(s);
+    pump(s, &f, 30);
+    make_question(&f, JDNS_RTYPE_PTR, 1);
+    add_ptr_answer(&f, 120, 0);
+    exchange(s, &f, 1); // the old target no longer suppresses the answer
+    jdns_rr_set_PTR(rr, (const unsigned char *)"other._demo._tcp.local.");
+    duplicate = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    consume_event(s, JDNS_EVENT_PUBLISH, duplicate, JDNS_STATUS_ERROR);
+    // An update to an already published target must leave both entries intact.
+    jdns_rr_set_PTR(rr, (const unsigned char *)"sample._demo._tcp.local.");
+    duplicate = jdns_publish(s, JDNS_PUBLISH_SHARED, rr);
+    consume_event(s, JDNS_EVENT_PUBLISH, duplicate, JDNS_STATUS_SUCCESS);
+    jdns_rr_set_PTR(rr, target);
+    jdns_update_publish(s, id, rr);
+    pump(s, &f, 30);
+    make_question(&f, JDNS_RTYPE_PTR, 1);
+    add_ptr_answer(&f, 120, 0);
+    exchange(s, &f, 1);
+    check_answer(&f, 0xe00000fb, 5353, 1);
+    jdns_rr_delete(rr);
+    jdns_session_delete(s);
+}
+
 static void known_answer_suppression(void)
 {
     FakeNetwork f = {0};
@@ -391,6 +443,7 @@ static void protocol_tests(void)
     question_routing();
     ipv6_routing();
     legacy_srv_target();
+    escaped_publication();
     known_answer_suppression();
     subscription_reset();
     reject_withdrawal_as_publication();
