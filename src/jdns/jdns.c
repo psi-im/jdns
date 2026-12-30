@@ -1257,7 +1257,9 @@ int jdns_set_nameservers(jdns_session_t *s, const jdns_nameserverlist_t *nslist)
 {
     int n, k;
 
-    if(s->async_unicast)
+    // Clearing the unicast server list ends all its queries. A multicast
+    // subscription must instead be unregistered from mdnsd before removal.
+    if(!s || !s->initialized || s->shutdown || s->mode != 0 || s->async_unicast || !nslist)
         return 0;
 
     // removed?

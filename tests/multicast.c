@@ -406,6 +406,21 @@ static int expect_ptr(jdns_session_t *s, int ttl, char first)
     return id;
 }
 
+static void reject_nameservers_during_subscription(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    jdns_nameserverlist_t *empty = jdns_nameserverlist_new();
+    int id = jdns_query(s, service, JDNS_RTYPE_PTR);
+    assert(!jdns_set_nameservers(s, empty));
+    assert(!next_event(s));
+    cache_ptr(s, &f, 120, 0, 's');
+    assert(expect_ptr(s, 120, 's') == id);
+    jdns_cancel_query(s, id);
+    jdns_nameserverlist_delete(empty);
+    jdns_session_delete(s);
+}
+
 static void overlapping_subscriptions(void)
 {
     FakeNetwork f = {0};
@@ -827,6 +842,7 @@ int main(void)
     reject_wrong_lifecycle();
     publication_lifecycle();
     received_ptr_and_goodbye();
+    reject_nameservers_during_subscription();
     overlapping_subscriptions();
     cache_flush_burst_and_rescue();
     multicast_clock_boundary(0);
