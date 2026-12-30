@@ -17,7 +17,7 @@ PUBLIC = {
     ],
     "include/jdns/jdns.h": [
         "jdns_session_new", "jdns_session_delete", "jdns_init_unicast",
-        "jdns_init_multicast", "jdns_init_async_unicast",
+        "jdns_init_multicast", "jdns_init_async_unicast", "jdns_set_tcp_fallback",
         "jdns_async_complete", "jdns_async_fail", "jdns_set_nameservers",
     ],
     "include/jdns/qjdns.h": [
@@ -45,7 +45,7 @@ PUBLIC = {
 C_CALLBACKS = {
     "time_now", "rand_int", "debug_line",
     "transport_bind", "transport_unbind", "transport_read", "transport_write",
-    "send", "cancel",
+    "send", "cancel", "tcp_send", "tcp_cancel",
 }
 
 def erased(text):

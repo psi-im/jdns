@@ -36,6 +36,9 @@ typedef struct query
 
     // packet id
     int dns_id;
+    // TCP borrows an endpoint until completion or removal from the session.
+    struct name_server *tcp_server;
+    int tcp_id;
     int async_inflight; /* native async transport currently owns this query */
 
     // what we are looking up
@@ -110,6 +113,8 @@ struct jdns_session
     jdns_callbacks_t cb;
     jdns_datagram_callbacks_t datagram;
     jdns_async_callbacks_t async;
+    jdns_tcp_callbacks_t tcp;
+    int tcp_count;
     int mode;
     int initialized; /* exactly one of async unicast, datagram unicast, mDNS */
     int async_unicast;

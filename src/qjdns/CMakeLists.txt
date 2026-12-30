@@ -8,6 +8,7 @@ set(qjdns_MOC_HDRS
     "${JDNS_INCLUDEDIR}/qjdns_externaltransport.h"
     qjdns_p.h
     qjdns_datagramtransport_p.h
+    qjdns_tcpstream_p.h
     qjdnsshared_p.h
 )
 

@@ -4,13 +4,12 @@
  * Licensed under the MIT license (see COPYING).
  */
 #include "qjdns_tcptransport.h"
+#include "qjdns_tcpstream_p.h"
 #include "qjdns_externaltransport.h"
 #include "qjdns_wire_p.h"
 
 #include <QAbstractSocket>
 #include <QHash>
-#include <QPointer>
-#include <QTcpSocket>
 
 namespace {
 void append16(QByteArray *out, quint16 value)
@@ -23,17 +22,11 @@ void append16(QByteArray *out, quint16 value)
 class QJDnsTcpTransport::Private
 {
 public:
-    struct Request {
-        QPointer<QTcpSocket> socket;
-        QByteArray received;
-        int expected = -1;
-    };
-
     QJDnsExternalTransport *core = nullptr;
     QString server;
     quint16 port = 0;
     QNetworkProxy proxy;
-    QHash<int, Request *> requests;
+    QHash<int, QJDnsTcpStream *> requests;
 };
 
 QJDnsTcpTransport::QJDnsTcpTransport(const QString &server, quint16 port,
@@ -81,15 +74,8 @@ void QJDnsTcpTransport::cancelRequest(int id)
 
 void QJDnsTcpTransport::cancelDns(int id)
 {
-    auto *request = d->requests.take(id);
-    if(!request)
-        return;
-    if(request->socket) {
-        request->socket->disconnect(this);
-        request->socket->abort();
-        request->socket->deleteLater();
-    }
-    delete request;
+    if(auto *stream = d->requests.take(id))
+        stream->cancel();
 }
 
 void QJDnsTcpTransport::finishDns(int id, const QByteArray &response, const QString &error)
@@ -114,53 +100,69 @@ void QJDnsTcpTransport::submitDns(int id, const QByteArray &packet)
         return;
     }
 
-    auto *request = new Private::Request;
-    auto *socket = new QTcpSocket(this);
-    request->socket = socket;
-    d->requests.insert(id, request);
-    socket->setProxy(d->proxy);
+    auto *stream = new QJDnsTcpStream(this);
+    d->requests.insert(id, stream);
+    stream->setProxy(d->proxy);
+    connect(stream, &QJDnsTcpStream::finished, this,
+            [this, id](const QByteArray &response, const QString &error) {
+        finishDns(id, response, error);
+    });
+    stream->start(d->server, d->port, packet, QJDnsWire::MaxMessageSize);
+}
 
-    connect(socket, &QTcpSocket::connected, this, [this, id, packet, socket]() {
-        if(!d->requests.contains(id))
-            return;
+void QJDnsTcpStream::cancel()
+{
+    disconnect(this);
+    disconnect(parent());
+    abort();
+    deleteLater();
+}
+
+void QJDnsTcpStream::start(const QString &server, quint16 port, const QByteArray &query,
+                           int responseLimit, const QHostAddress &bindAddress)
+{
+    // Keep the UDP interface choice even when opening a separate TCP socket.
+    if(!bindAddress.isNull() && bindAddress != QHostAddress::Any && bindAddress != QHostAddress::AnyIPv4
+       && bindAddress != QHostAddress::AnyIPv6 && !bind(bindAddress, 0))
+    {
+        emit finished({}, QStringLiteral("Cannot bind DNS-over-TCP socket: %1").arg(errorString()));
+        return;
+    }
+    setReadBufferSize(responseLimit + 2);
+    connect(this, &QTcpSocket::connected, this, [this, query]() {
         QByteArray framed;
-        append16(&framed, quint16(packet.size()));
-        framed += packet;
-        if(socket->write(framed) != framed.size())
-            finishDns(id, {}, QStringLiteral("Could not queue complete DNS-over-TCP request"));
+        append16(&framed, quint16(query.size()));
+        framed += query;
+        if(write(framed) != framed.size())
+            emit finished({}, QStringLiteral("Could not queue complete DNS-over-TCP request"));
     });
 
-    connect(socket, &QTcpSocket::readyRead, this, [this, id, socket]() {
-        auto *req = d->requests.value(id);
-        if(!req)
-            return;
-        req->received += socket->readAll();
-        if(req->received.size() > QJDnsWire::MaxMessageSize + 2) {
-            finishDns(id, {}, QStringLiteral("DNS-over-TCP response exceeds size limit"));
+    connect(this, &QTcpSocket::readyRead, this, [this, responseLimit]() {
+        received += readAll();
+        if(received.size() > responseLimit + 2) {
+            emit finished({}, QStringLiteral("DNS-over-TCP response exceeds size limit"));
             return;
         }
-        if(req->expected == -1 && req->received.size() >= 2) {
-            req->expected = QJDnsWire::read16(req->received, 0);
-            if(req->expected < 12 || req->expected > QJDnsWire::MaxMessageSize) {
-                finishDns(id, {}, QStringLiteral("Invalid DNS-over-TCP frame length"));
+        if(expected == -1 && received.size() >= 2) {
+            expected = QJDnsWire::read16(received, 0);
+            if(expected < 12 || expected > responseLimit) {
+                emit finished({}, QStringLiteral("Invalid DNS-over-TCP frame length"));
                 return;
             }
         }
-        if(req->expected != -1 && req->received.size() >= req->expected + 2)
-            finishDns(id, req->received.mid(2, req->expected), {});
+        if(expected != -1 && received.size() >= expected + 2)
+            emit finished(received.mid(2, expected), {});
     });
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-    connect(socket, &QTcpSocket::errorOccurred, this, [this, id, socket](QAbstractSocket::SocketError) {
-        finishDns(id, {}, QStringLiteral("DNS-over-TCP socket: %1").arg(socket->errorString()));
-    });
+    connect(this, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError) {
 #else
-    connect(socket, static_cast<void (QAbstractSocket::*)(QAbstractSocket::SocketError)>(&QAbstractSocket::error),
-            this, [this, id, socket](QAbstractSocket::SocketError) {
-        finishDns(id, {}, QStringLiteral("DNS-over-TCP socket: %1").arg(socket->errorString()));
-    });
+    connect(this, static_cast<void (QAbstractSocket::*)(QAbstractSocket::SocketError)>(&QAbstractSocket::error),
+            this, [this](QAbstractSocket::SocketError) {
 #endif
-    connect(socket, &QTcpSocket::disconnected, this, [this, id]() {
-        finishDns(id, {}, QStringLiteral("DNS-over-TCP connection closed before receiving a complete response"));
+        emit finished({}, QStringLiteral("DNS-over-TCP socket: %1").arg(errorString()));
     });
-    socket->connectToHost(d->server, d->port);
+    connect(this, &QTcpSocket::disconnected, this, [this]() {
+        emit finished({}, QStringLiteral("DNS-over-TCP connection closed before receiving a complete response"));
+    });
+    connectToHost(server, port);
 }

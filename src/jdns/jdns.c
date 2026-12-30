@@ -31,6 +31,9 @@
 
 #define JDNS_UNICAST_OUT_MAX  512
 #define JDNS_UNICAST_IN_MAX   16384
+#define JDNS_TCP_IN_MAX       65535
+#define JDNS_TCP_MAX_ACTIVE   32
+#define JDNS_TCP_TIMEOUT_MS   5000
 
 // cache no more than 7 days
 #define JDNS_TTL_MAX          (86400 * 7)
@@ -648,6 +651,8 @@ query_t *query_new()
     q->nxdomain_received = 0;
     q->nxdomain_ttl = 0;
     q->nxdomain_aliases = 0;
+    q->tcp_server = 0;
+    q->tcp_id = -1;
     q->async_inflight = 0;
     q->cname_chain_count = 0;
     q->cname_parent = 0;
@@ -888,6 +893,9 @@ jdns_session_t *jdns_session_new(jdns_callbacks_t *callbacks)
     s = alloc_type(jdns_session_t);
     memcpy(&s->cb, callbacks, sizeof(jdns_callbacks_t));
     s->mode = 0;
+    s->tcp.tcp_send = 0;
+    s->tcp.tcp_cancel = 0;
+    s->tcp_count = 0;
     s->async_unicast = 0;
     s->initialized = 0;
     s->shutdown = 0;
@@ -921,10 +929,38 @@ jdns_session_t *jdns_session_new(jdns_callbacks_t *callbacks)
     return s;
 }
 
+/* A stream attempt temporarily owns the query timer. Revoke its ID before
+ * notifying the backend so a late completion cannot affect another attempt. */
+static name_server_t *detach_tcp(jdns_session_t *s, query_t *q, int cancel)
+{
+    name_server_t *ns = q->tcp_server;
+    int id = q->tcp_id;
+    q->tcp_server = 0;
+    q->tcp_id = -1;
+    --s->tcp_count;
+    q->time_start = 0;
+    q->time_next = 0;
+    if(cancel)
+        s->tcp.tcp_cancel(s, s->cb.app, id);
+    return ns;
+}
+
+static void cancel_all_tcp(jdns_session_t *s)
+{
+    int i;
+    for(i = 0; s->tcp_count && i < s->queries->count; ++i)
+    {
+        query_t *q = (query_t *)s->queries->item[i];
+        if(q->tcp_server)
+            detach_tcp(s, q, 1);
+    }
+}
+
 void jdns_session_delete(jdns_session_t *s)
 {
     if(!s)
         return;
+    cancel_all_tcp(s);
     if(s->handle)
         s->datagram.transport_unbind(s, s->cb.app, s->handle);
     if(s->async_unicast && s->async.cancel)
@@ -1018,10 +1054,8 @@ static void _set_hold_ids_enabled(jdns_session_t *s, int enabled)
 
 static int _int_wrap(int *src, int start)
 {
-    int x;
-    x = (*src)++;
-    if(*src < start)
-        *src = start;
+    int x = *src;
+    *src = x == INT_MAX ? start : x + 1;
     return x;
 }
 
@@ -1034,7 +1068,8 @@ int get_next_qid(jdns_session_t *s){
         id = _int_wrap(&s->next_qid, 0);
         for(n = 0; n < s->queries->count; ++n)
         {
-            if(((query_t *)s->queries->item[n])->id == id)
+            const query_t *q = (const query_t *)s->queries->item[n];
+            if(q->id == id || q->tcp_id == id)
             {
                 id = -1;
                 break;
@@ -1163,6 +1198,17 @@ int jdns_init_unicast(jdns_session_t *s, const jdns_datagram_callbacks_t *callba
     return 1;
 }
 
+int jdns_set_tcp_fallback(jdns_session_t *s, const jdns_tcp_callbacks_t *callbacks)
+{
+    if(!s || !s->initialized || s->shutdown || s->mode != 0 ||
+       s->async_unicast || s->queries->count ||
+       (callbacks && (!callbacks->tcp_send || !callbacks->tcp_cancel)))
+        return 0;
+    s->tcp.tcp_send = callbacks ? callbacks->tcp_send : 0;
+    s->tcp.tcp_cancel = callbacks ? callbacks->tcp_cancel : 0;
+    return 1;
+}
+
 int jdns_init_async_unicast(jdns_session_t *s, const jdns_async_callbacks_t *callbacks)
 {
     if(!s || s->initialized || !callbacks || !callbacks->send || !callbacks->cancel)
@@ -1201,7 +1247,10 @@ int jdns_init_multicast(jdns_session_t *s, const jdns_datagram_callbacks_t *call
 void jdns_shutdown(jdns_session_t *s)
 {
     if(s->shutdown == 0)
-        s->shutdown = 1; // request shutdown
+    {
+        s->shutdown = 1;
+        cancel_all_tcp(s);
+    }
 }
 
 int jdns_set_nameservers(jdns_session_t *s, const jdns_nameserverlist_t *nslist)
@@ -1235,10 +1284,15 @@ int jdns_set_nameservers(jdns_session_t *s, const jdns_nameserverlist_t *nslist)
 
             _debug_line(s, "ns [%s:%d] (id=%d) removed", ns->address->c_str, ns->port, ns->id);
             ns_id = ns->id;
+            for(i = 0; i < s->queries->count; ++i)
+            {
+                query_t *q = (query_t *)s->queries->item[i];
+                if(q->tcp_server == ns)
+                    detach_tcp(s, q, 1);
+                query_name_server_gone(q, ns_id);
+            }
             list_remove(s->name_servers, ns);
             --k; // adjust position
-            for(i = 0; i < s->queries->count; ++i)
-                query_name_server_gone((query_t *)s->queries->item[i], ns_id);
         }
     }
 
@@ -1553,27 +1607,23 @@ void _process_message(jdns_session_t *s, jdns_packet_t *p, int64_t now, query_t 
 static query_t *_find_async_query(jdns_session_t *s, int request_id)
 {
     int i;
-    if(!s || !s->async_unicast || s->shutdown)
+    if(!s || (!s->async_unicast && !s->tcp_count) || s->shutdown)
         return 0;
     for(i = 0; i < s->queries->count; ++i)
     {
         query_t *q = (query_t *)s->queries->item[i];
-        if(q->id == request_id && q->async_inflight)
+        if((q->async_inflight && q->id == request_id) ||
+           (q->tcp_server && q->tcp_id == request_id))
             return q;
     }
     return 0;
 }
 
-int jdns_async_fail(jdns_session_t *s, int request_id, int status)
-{
-    query_t *q = _find_async_query(s, request_id);
-    int k;
-    if(!q)
-        return 0;
-    if(status != JDNS_STATUS_ERROR && status != JDNS_STATUS_TIMEOUT)
-        status = JDNS_STATUS_ERROR;
+static void cache_nxdomain(jdns_session_t *s, const query_t *q, int64_t now);
 
-    q->async_inflight = 0;
+static void finish_query_error(jdns_session_t *s, query_t *q, int status)
+{
+    int k;
     for(k = 0; k < q->req_ids_count; ++k)
     {
         jdns_event_t *event = jdns_event_new();
@@ -1601,6 +1651,53 @@ int jdns_async_fail(jdns_session_t *s, int request_id, int status)
 
     _remove_query_datagrams(s, q);
     list_remove(s->queries, q);
+}
+
+/* A failed UDP or TCP attempt only rules out its own configured server.
+ * Return true if the query was retired. A native backend owns all retries. */
+static int server_failure(jdns_session_t *s, query_t *q, const name_server_t *ns,
+                          int64_t now, int status)
+{
+    int i;
+    if(ns)
+    {
+        if(!query_server_tried(q, ns->id))
+            query_add_server_tried(q, ns->id);
+        if(!query_server_failed(q, ns->id))
+            query_add_server_failed(q, ns->id);
+        for(i = 0; i < s->name_servers->count; ++i)
+        {
+            const name_server_t *other = (const name_server_t *)s->name_servers->item[i];
+            if(!query_server_failed(q, other->id))
+                return 0;
+        }
+    }
+    if(q->nxdomain)
+    {
+        cache_nxdomain(s, q, now);
+        status = JDNS_STATUS_NXDOMAIN;
+    }
+    finish_query_error(s, q, status);
+    return 1;
+}
+
+int jdns_async_fail(jdns_session_t *s, int request_id, int status)
+{
+    query_t *q = _find_async_query(s, request_id);
+    if(!q)
+        return 0;
+    if(status != JDNS_STATUS_TIMEOUT)
+        status = JDNS_STATUS_ERROR;
+    if(q->tcp_server)
+    {
+        name_server_t *ns = detach_tcp(s, q, 0);
+        server_failure(s, q, ns, jdns_now(s), status);
+    }
+    else
+    {
+        q->async_inflight = 0;
+        finish_query_error(s, q, status);
+    }
     return 1;
 }
 
@@ -1624,14 +1721,19 @@ int jdns_async_complete(jdns_session_t *s, int request_id,
 
     if(!q)
         return 0;
-    if(!data || size < 12 || size > JDNS_UNICAST_IN_MAX ||
+    if(q->tcp_server && jdns_now(s) - q->time_start >= JDNS_TCP_TIMEOUT_MS)
+    {
+        jdns_async_fail(s, request_id, JDNS_STATUS_TIMEOUT);
+        return 0;
+    }
+    if(!data || size < 12 || size > (q->tcp_server ? JDNS_TCP_IN_MAX : JDNS_UNICAST_IN_MAX) ||
        !jdns_packet_import_complete(&packet, data, size))
     {
         jdns_async_fail(s, request_id, JDNS_STATUS_ERROR);
         return 0;
     }
 
-    /* Any stream fallback belongs to the native transport. */
+    /* A stream response cannot trigger another stream retry. */
     if(packet->opts.tc || !matches_unicast_reply(packet, q))
     {
         jdns_packet_delete(packet);
@@ -1639,15 +1741,18 @@ int jdns_async_complete(jdns_session_t *s, int request_id,
         return 0;
     }
 
-    q->async_inflight = 0;
-    _process_message(s, packet, jdns_now(s), q, 0);
+    {
+        name_server_t *ns = q->tcp_server ? detach_tcp(s, q, 0) : 0;
+        q->async_inflight = 0;
+        _process_message(s, packet, jdns_now(s), q, ns);
+    }
     jdns_packet_delete(packet);
     return 1;
 }
 
 
 // return 1 if 'q' should be deleted, 0 if not
-int _process_response(jdns_session_t *s, jdns_response_t *r, int nxdomain, int64_t now, query_t *q);
+static int process_answer(jdns_session_t *s, jdns_response_t *r, query_t *q);
 
 static jdns_response_t *cache_get_response(jdns_session_t *s, const unsigned char *qname, int qtype,
                                            int64_t now, int *nxdomain)
@@ -1752,8 +1857,10 @@ void _unicast_cancel(jdns_session_t *s, query_t *q)
 {
     /* An asynchronous transport is a request, not a datagram to leave
        running for one minute to opportunistically warm the cache. */
-    if(s->async_unicast)
+    if(s->async_unicast || q->tcp_server)
     {
+        if(q->tcp_server)
+            detach_tcp(s, q, 1);
         if(q->async_inflight)
         {
             q->async_inflight = 0;
@@ -1960,6 +2067,16 @@ int _unicast_do_writes(jdns_session_t *s, int64_t now)
         if(timeleft > 0)
             continue;
 
+        if(q->tcp_server)
+        {
+            name_server_t *ns = detach_tcp(s, q, 1);
+            if(server_failure(s, q, ns, now, JDNS_STATUS_TIMEOUT))
+            {
+                --n;
+                continue;
+            }
+        }
+
         if(q->step != -1)
         {
             int nxdomain;
@@ -1967,7 +2084,12 @@ int _unicast_do_writes(jdns_session_t *s, int64_t now)
             if(r)
             {
                 _debug_line(s, "[%d] using cached answer", q->id);
-                if(_process_response(s, r, nxdomain, -1, q))
+                if(nxdomain)
+                {
+                    finish_query_error(s, q, JDNS_STATUS_NXDOMAIN);
+                    --n;
+                }
+                else if(process_answer(s, r, q))
                 {
                     _remove_query_datagrams(s, q);
                     list_remove(s->queries, q);
@@ -2002,34 +2124,7 @@ int _unicast_do_writes(jdns_session_t *s, int64_t now)
 
         if(giveup)
         {
-            // report event to any requests listening
-            for(k = 0; k < q->req_ids_count; ++k)
-            {
-                jdns_event_t *event = jdns_event_new();
-                event->type = JDNS_EVENT_RESPONSE;
-                event->id = q->req_ids[k];
-                event->status = JDNS_STATUS_TIMEOUT;
-                _append_event_and_hold_id(s, event);
-            }
-
-            // report error to parent
-            if(q->cname_parent)
-            {
-                // report event to any requests listening
-                query_t *cq = q->cname_parent;
-                for(k = 0; k < cq->req_ids_count; ++k)
-                {
-                    jdns_event_t *event = jdns_event_new();
-                    event->type = JDNS_EVENT_RESPONSE;
-                    event->id = cq->req_ids[k];
-                    event->status = JDNS_STATUS_TIMEOUT;
-                    _append_event_and_hold_id(s, event);
-                }
-                list_remove(s->queries, cq);
-            }
-
-            _remove_query_datagrams(s, q);
-            list_remove(s->queries, q);
+            finish_query_error(s, q, JDNS_STATUS_TIMEOUT);
             --n; // adjust position
             continue;
         }
@@ -2044,34 +2139,7 @@ int _unicast_do_writes(jdns_session_t *s, int64_t now)
             {
                 _debug_line(s, "unable to reserve packet id");
 
-                // report event to any requests listening
-                for(k = 0; k < q->req_ids_count; ++k)
-                {
-                    jdns_event_t *event = jdns_event_new();
-                    event->type = JDNS_EVENT_RESPONSE;
-                    event->id = q->req_ids[k];
-                    event->status = JDNS_STATUS_ERROR;
-                    _append_event_and_hold_id(s, event);
-                }
-
-                // report error to parent
-                if(q->cname_parent)
-                {
-                    // report event to any requests listening
-                    query_t *cq = q->cname_parent;
-                    for(k = 0; k < cq->req_ids_count; ++k)
-                    {
-                        jdns_event_t *event = jdns_event_new();
-                        event->type = JDNS_EVENT_RESPONSE;
-                        event->id = cq->req_ids[k];
-                        event->status = JDNS_STATUS_ERROR;
-                        _append_event_and_hold_id(s, event);
-                    }
-                    list_remove(s->queries, cq);
-                }
-
-                _remove_query_datagrams(s, q);
-                list_remove(s->queries, q);
+                finish_query_error(s, q, JDNS_STATUS_ERROR);
                 --n; // adjust position
                 continue;
             }
@@ -2083,37 +2151,7 @@ int _unicast_do_writes(jdns_session_t *s, int64_t now)
             // datagram/UDP destination or socket handle is instantiated.
             if(!q->async_inflight && !_dispatch_async_query(s, q))
             {
-                // The query cannot be encoded (a label is too long, for
-                // example). Without a retry timer it would never finish.
-
-                // report event to any requests listening
-                for(k = 0; k < q->req_ids_count; ++k)
-                {
-                    jdns_event_t *event = jdns_event_new();
-                    event->type = JDNS_EVENT_RESPONSE;
-                    event->id = q->req_ids[k];
-                    event->status = JDNS_STATUS_ERROR;
-                    _append_event_and_hold_id(s, event);
-                }
-
-                // report error to parent
-                if(q->cname_parent)
-                {
-                    // report event to any requests listening
-                    query_t *cq = q->cname_parent;
-                    for(k = 0; k < cq->req_ids_count; ++k)
-                    {
-                        jdns_event_t *event = jdns_event_new();
-                        event->type = JDNS_EVENT_RESPONSE;
-                        event->id = cq->req_ids[k];
-                        event->status = JDNS_STATUS_ERROR;
-                        _append_event_and_hold_id(s, event);
-                    }
-                    list_remove(s->queries, cq);
-                }
-
-                _remove_query_datagrams(s, q);
-                list_remove(s->queries, q);
+                finish_query_error(s, q, JDNS_STATUS_ERROR);
                 --n; // adjust position
                 continue;
             }
@@ -2144,7 +2182,13 @@ int _unicast_do_writes(jdns_session_t *s, int64_t now)
             }
         }
 
-        // in theory, it is not possible for 'ns' to be null here
+        // Reconfiguration can remove the last untried server.
+        if(!ns)
+        {
+            server_failure(s, q, 0, now, JDNS_STATUS_ERROR);
+            --n;
+            continue;
+        }
 
         // don't send the packet if there is already one in the queue
         already_sending = 0;
@@ -2310,6 +2354,34 @@ static name_server_t *reply_source(const jdns_session_t *s, const query_t *q,
     return group;
 }
 
+static int start_tcp(jdns_session_t *s, query_t *q, name_server_t *ns, int64_t now)
+{
+    jdns_packet_t *request;
+    int accepted;
+    const jdns_address_t *addr = ns->address;
+    if(!s->tcp.tcp_send || s->tcp_count >= JDNS_TCP_MAX_ACTIVE || q->step < 0 ||
+       (addr->isIpv6 ? addr->addr.v6[0] == 0xff : (addr->addr.v4 >> 28) == 0xe))
+        return 0;
+    request = _make_query_packet(s, q);
+    if(!request)
+        return 0;
+    q->tcp_id = get_next_qid(s);
+    accepted = s->tcp.tcp_send(s, s->cb.app, q->tcp_id, addr, ns->port,
+                               request->raw_data, request->raw_size);
+    jdns_packet_delete(request);
+    if(!accepted)
+    {
+        q->tcp_id = -1;
+        return 0;
+    }
+    _remove_query_datagrams(s, q);
+    q->tcp_server = ns;
+    ++s->tcp_count;
+    q->time_start = now;
+    q->time_next = JDNS_TCP_TIMEOUT_MS;
+    return 1;
+}
+
 int _unicast_do_reads(jdns_session_t *s, int64_t now)
 {
     int need_read;
@@ -2352,15 +2424,22 @@ int _unicast_do_reads(jdns_session_t *s, int64_t now)
         _debug_line(s, "RECV %s:%d (size=%d)", addr->c_str, port, bufsize);
         _print_hexdump(s, buf, bufsize);
 
-        if(!jdns_packet_import_complete(&packet, buf, bufsize))
+        // A TC response may end in the middle of a record. Only a complete
+        // matching question may trigger a stream retry. Never deliver its RRs.
+        if(!jdns_packet_import(&packet, buf, bufsize))
         {
-            _debug_line(s, "error parsing packet / too large");
-
+            jdns_address_delete(addr);
+            continue;
+        }
+        if(!packet->fully_parsed && !(s->tcp.tcp_send && packet->opts.tc))
+        {
+            jdns_packet_delete(packet);
             jdns_address_delete(addr);
             continue;
         }
 
-        _print_packet(s, packet);
+        if(packet->fully_parsed)
+            _print_packet(s, packet);
 
         if(s->queries->count == 0)
         {
@@ -2387,7 +2466,7 @@ int _unicast_do_reads(jdns_session_t *s, int64_t now)
             }
         }
 
-        if(q && matches_unicast_reply(packet, q))
+        if(q && !q->tcp_server && matches_unicast_reply(packet, q))
             ns = reply_source(s, q, addr, port);
         jdns_address_delete(addr);
 
@@ -2398,7 +2477,9 @@ int _unicast_do_reads(jdns_session_t *s, int64_t now)
             continue;
         }
 
-        _process_message(s, packet, now, q, ns);
+        if(!query_server_failed(q, ns->id) &&
+           (!packet->opts.tc || !start_tcp(s, q, ns, now)))
+            _process_message(s, packet, now, q, ns);
         jdns_packet_delete(packet);
     }
 
@@ -2626,105 +2707,23 @@ void _process_message(jdns_session_t *s, jdns_packet_t *packet, int64_t now, que
         }
     }
 
-    // this server returned an error?
-    if(!r && ns)
+    if(!r)
     {
-        // all failed servers must also be considered tried servers,
-        //   so mark as tried if necessary.  this can happen if the
-        //   tried list is cleared (to perform retrying) and then an
-        //   error is received
-        if(!query_server_tried(q, ns->id))
-            query_add_server_tried(q, ns->id);
-
-        if(!query_server_failed(q, ns->id))
-            query_add_server_failed(q, ns->id);
+        server_failure(s, q, ns, now, JDNS_STATUS_ERROR);
+        return;
     }
 
-    if(_process_response(s, r, 0, now, q))
+    if(process_answer(s, r, q))
     {
         _remove_query_datagrams(s, q);
         list_remove(s->queries, q);
     }
-
     jdns_response_delete(r);
 }
 
-// 'r' can be null, for processing an error
-// 'now' can be -1, if processing a cached response ('r' always non-null)
-int _process_response(jdns_session_t *s, jdns_response_t *r, int nxdomain, int64_t now, query_t *q)
+static int process_answer(jdns_session_t *s, jdns_response_t *r, query_t *q)
 {
     int k;
-    int do_error = 0;
-    int do_nxdomain = 0;
-
-    // error
-    if(!r)
-    {
-        int all_errored;
-
-        // if not all servers have errored, ignore error
-        all_errored = 1;
-        for(k = 0; k < s->name_servers->count; ++k)
-        {
-            name_server_t *ns = (name_server_t *)s->name_servers->item[k];
-            if(!query_server_failed(q, ns->id))
-            {
-                all_errored = 0;
-                break;
-            }
-        }
-        if(!all_errored)
-            return 0;
-
-        do_error = 1;
-
-        // if we picked up an nxdomain along the way, act on it now
-        if(q->nxdomain)
-        {
-            do_nxdomain = 1;
-            cache_nxdomain(s, q, now);
-        }
-    }
-    else if(nxdomain)
-    {
-        do_error = 1;
-        do_nxdomain = 1;
-    }
-
-    if(do_error)
-    {
-        // report event to any requests listening
-        for(k = 0; k < q->req_ids_count; ++k)
-        {
-            jdns_event_t *event = jdns_event_new();
-            event->type = JDNS_EVENT_RESPONSE;
-            event->id = q->req_ids[k];
-            if(do_nxdomain)
-                event->status = JDNS_STATUS_NXDOMAIN;
-            else
-                event->status = JDNS_STATUS_ERROR;
-            _append_event_and_hold_id(s, event);
-        }
-
-        // report error to parent
-        if(q->cname_parent)
-        {
-            // report event to any requests listening
-            query_t *cq = q->cname_parent;
-            for(k = 0; k < cq->req_ids_count; ++k)
-            {
-                jdns_event_t *event = jdns_event_new();
-                event->type = JDNS_EVENT_RESPONSE;
-                event->id = cq->req_ids[k];
-                event->status = do_nxdomain ? JDNS_STATUS_NXDOMAIN : JDNS_STATUS_ERROR;
-                _append_event_and_hold_id(s, event);
-            }
-            list_remove(s->queries, cq);
-        }
-
-        return 1;
-    }
-
     // all we got was a cname that we didn't ask for?
     if(r->answerCount == 1 && r->answerRecords[0]->type == JDNS_RTYPE_CNAME && q->qtype != JDNS_RTYPE_CNAME && q->qtype != JDNS_RTYPE_ANY)
     {
