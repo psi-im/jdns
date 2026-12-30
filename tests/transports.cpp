@@ -887,13 +887,14 @@ private slots:
     void tlsCancelDuringFactory()
     {
         QPointer<FakeTls> driver;
-        QJDnsTlsTransport transport("resolver.invalid", 853, QNetworkProxy(QNetworkProxy::NoProxy), {},
+        std::unique_ptr<QJDnsTlsTransport> transport;
+        transport.reset(new QJDnsTlsTransport("resolver.invalid", 853, QNetworkProxy(QNetworkProxy::NoProxy), {},
             [&](QObject *parent) {
                 driver = new FakeTls(parent);
-                transport.cancelRequest(1);
+                transport->cancelRequest(1);
                 return driver.data();
-            });
-        transport.startRequest(1, QByteArray(12, 0));
+            }));
+        transport->startRequest(1, QByteArray(12, 0));
         QCoreApplication::processEvents();
         QVERIFY(driver);
         QVERIFY(driver->server.isEmpty());
