@@ -50,6 +50,15 @@ static void timers(void)
     jdns_push_delete(s);
 
     s = session();
+    memcpy(message, welcome, sizeof(message));
+    message[1] = 0;
+    message[2] = 0x30;
+    message[18] = 3;
+    message[19] = 232;
+    expect(jdns_push_receive(s, 2100, message, sizeof(message)), JDNS_PUSH_CLOSE);
+    jdns_push_delete(s);
+
+    s = session();
     assert(!jdns_push_step(s, 10099, &wait) && wait == 1);
     expect(jdns_push_step(s, 10100, &wait), JDNS_PUSH_SEND);
     memcpy(message, welcome, sizeof(message));
@@ -97,7 +106,7 @@ static void retry_and_cancel(void)
     e = jdns_push_unsubscribe(s, 102, 2);
     assert(e && e->wire->size == 18 && !memcmp(e->wire->data + 12, "\0\102\0\2\0\2", 6));
     expect(e, JDNS_PUSH_SEND);
-    assert(!jdns_push_receive(s, 103, ack, sizeof(ack)));
+    expect(jdns_push_receive(s, 103, ack, sizeof(ack)), JDNS_PUSH_CANCELLED);
     assert(!jdns_push_unsubscribe(s, 104, 2));
     expect(jdns_push_receive(s, 105, ack, sizeof(ack)), JDNS_PUSH_ABORT);
     jdns_push_delete(s);

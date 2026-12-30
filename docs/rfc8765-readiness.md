@@ -82,7 +82,8 @@ push->enableDiscovery(trustedResolver,
 The client walks SOA ancestors, accepts an enclosing authority SOA when
 available and selects `_dns-push-tls._tcp` targets by SRV priority and
 weight. The resolver owns the discovery cache and its TTLs. Direct
-address queries use that resolver. Explicit SOCKS5 routes pass the
+address queries use that resolver. The client tries the returned A and
+AAAA addresses in turn if TLS cannot be established. Explicit SOCKS5 routes pass the
 hostname to the proxy. TLS always verifies the target identity.
 There is no automatic plaintext, mDNS or polling fallback.
 
@@ -109,7 +110,8 @@ means no timer is needed. A zero wait asks for another step now.
 * Apply UPDATE changes in sequence. Use `jdns_push_matches` to route each
   change to all relevant active IDs. A PUSH message has no subscription ID.
 * Honour REJECTED and CLOSE delays across connections. A rejection can also
-  refer to a previously cancelled request. Close gracefully on CLOSE and
+  refer to a previously cancelled request. CANCELLED retires its ID when
+  the late response is successful. Close gracefully on CLOSE and
   forcibly on ABORT. Recreate the session and subscriptions after reconnect.
 * Free every event with `jdns_push_event_delete` and the session with
   `jdns_push_delete`. Events own their records independently of the session.

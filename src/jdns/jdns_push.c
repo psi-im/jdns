@@ -505,6 +505,8 @@ jdns_push_event_t *jdns_push_receive(jdns_push_t *s, int64_t now, const unsigned
             s->idle_since = now;
             return event_new(JDNS_PUSH_READY, id);
         }
+        if(!s->count && s->inactivity != UINT32_MAX && now >= s->idle_since + s->inactivity)
+            return finish(s, JDNS_PUSH_CLOSE, 0, 0);
         return NULL;
     }
     if(!s->established || (response && id == s->keep_id))
@@ -526,7 +528,7 @@ jdns_push_event_t *jdns_push_receive(jdns_push_t *s, int64_t now, const unsigned
             jdns_push_event_t *e;
             remove_sub(s, link, now);
             if(cancelled && !code)
-                return NULL;
+                return event_new(JDNS_PUSH_CANCELLED, id);
             e = event_new(JDNS_PUSH_REJECTED, id);
             e->rcode = code;
             e->retry_ms = delay;

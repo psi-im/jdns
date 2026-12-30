@@ -18,6 +18,7 @@ typedef enum {
     JDNS_PUSH_SEND,       /**< Send wire over the same authenticated session. */
     JDNS_PUSH_READY,      /**< Initial Keepalive acknowledged. */
     JDNS_PUSH_ACCEPTED,   /**< Subscription id is now active. */
+    JDNS_PUSH_CANCELLED,  /**< Late successful reply to a cancelled subscription. */
     JDNS_PUSH_REJECTED,   /**< Subscription failed. Observe retry_ms. */
     JDNS_PUSH_UPDATE,     /**< Ordered changes, possibly empty after filtering. */
     JDNS_PUSH_CLOSE,      /**< Close gracefully and observe retry_ms. */

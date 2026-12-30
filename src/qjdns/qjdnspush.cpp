@@ -54,6 +54,7 @@ struct Endpoint {
     QString host;
     quint16 port;
     QString identity;
+    QStringList addresses;
     QString key() const { return identity.toLower() + QLatin1Char(':') + QString::number(port); }
 };
 
@@ -98,7 +99,12 @@ struct Watch : QObject {
     int addressType = 0;
     Endpoint resolving;
     qint64 notAuth = 0;
-    qint64 retry = -1;
+    qint64 retry = -1, earliest = -1;
+    void rememberRetry(qint64 until)
+    {
+        if(earliest < 0 || until < earliest)
+            earliest = until;
+    }
 };
 
 struct Link : QObject {
@@ -203,11 +209,15 @@ public:
 
     void clear(Watch *w)
     {
-        for(const auto &c : qAsConst(w->cache))
+        for(const auto &c : w->cache)
             cacheBytes -= cost(c);
         w->cache.clear();
-        if(w->active)
+        if(w->active) {
+            // The resolver owns SOA/SRV TTLs. Rediscover after an active subscription ends.
+            w->zone.clear();
+            w->alternatives.clear();
             notify(w, [](Push *client, int id) { emit client->reset(id); });
+        }
         w->active = false;
         w->link = nullptr;
         w->remote = 0;
@@ -290,17 +300,21 @@ public:
             return;
         const auto key = l->endpoint.key();
         links.remove(key);
+        if(code < 0 && !delay && !l->session && !l->endpoint.addresses.isEmpty()) {
+            auto ep = l->endpoint;
+            ep.host = ep.addresses.takeFirst();
+            for(auto *w : l->watchers)
+                attach(w, ep);
+            dispose(l, false);
+            return;
+        }
         auto &service = services[key];
         if(code < 0 && !delay)
             delay = (l->session && !l->ready) || ++service.drops > 1 ? 3600000 : 1000;
         service.until = qMax(service.until, clock.elapsed() + delay);
-        for(auto *w : qAsConst(l->watchers)) {
-            // Re-run discovery after a working session drops. The resolver
-            // owns SOA/SRV TTLs. Never reuse a stale target list.
-            if(w->active) {
-                w->zone.clear();
-                w->alternatives.clear();
-            }
+        for(auto *w : l->watchers) {
+            if(!w->zone.isEmpty())
+                w->rememberRetry(service.blocked(w->owner));
             clear(w);
             report(w, code, reason, delay);
             next(w);
@@ -352,6 +366,9 @@ public:
             for(Watch *w : l->watchers.values())
                 sendSubscription(l, w);
             break;
+        case JDNS_PUSH_CANCELLED:
+            l->cancelledZones.remove(e->id);
+            break;
         case JDNS_PUSH_ACCEPTED:
             if(auto *w = l->requests.value(e->id)) {
                 w->active = true;
@@ -374,6 +391,8 @@ public:
                     if(w->zone.isEmpty())
                         w->notAuth = until;
                 }
+                if(!w->zone.isEmpty())
+                    w->rememberRetry(service.blocked(w->owner));
                 l->detach(w);
                 clear(w);
                 report(w, e->rcode, QStringLiteral("Subscription rejected"), e->retry_ms);
@@ -421,7 +440,7 @@ public:
             l->input.append(data.constData() + pos, n);
             pos += n;
             if(l->input.size() < 2)
-                return;
+                break;
             const int length = QJDnsWire::read16(l->input, 0);
             if(length < 12) {
                 lost(l, -1, QStringLiteral("Short DSO frame"), 3600000, false);
@@ -498,7 +517,7 @@ public:
     void defer(Watch *w, qint64 until)
     {
         w->retry = until;
-        const int ms = int(qBound<qint64>(0, until - clock.elapsed(), INT_MAX));
+        const int ms = int(qBound(qint64(0), until - clock.elapsed(), qint64(INT_MAX)));
         if(!retryTimer.isActive() || retryTimer.remainingTime() > ms)
             retryTimer.start(ms);
     }
@@ -514,7 +533,8 @@ public:
                 else
                     ++z;
             }
-            if(i->until <= now && zones.isEmpty() && !links.contains(i.key()) && i.key() != primary.key())
+            if(i->until <= now && (!i->drops || now - i->until >= 3600000)
+               && zones.isEmpty() && !links.contains(i.key()) && i.key() != primary.key())
                 i = services.erase(i);
             else
                 ++i;
@@ -546,11 +566,12 @@ public:
                 return;
             }
             if(w->zone.isEmpty()) {
+                w->earliest = -1;
                 w->search = w->owner;
                 query(w, w->search, 6);
                 return;
             }
-            qint64 earliest = services[primary.key()].blocked(w->owner);
+            w->rememberRetry(services[primary.key()].blocked(w->owner));
             while(!w->alternatives.isEmpty()) {
                 auto ep = w->alternatives.takeFirst();
                 const auto until = services[ep.key()].blocked(w->owner);
@@ -565,18 +586,18 @@ public:
                     }
                     return;
                 }
-                earliest = qMin(earliest, until);
+                w->rememberRetry(until);
             }
             w->zone.clear();
             w->alternatives.clear();
-            defer(w, earliest);
+            defer(w, w->earliest);
         });
     }
 
     void discoveryFailed(Watch *w)
     {
         const qint64 now = clock.elapsed();
-        const qint64 wait = qBound<qint64>(1000, services[primary.key()].blocked(w->owner) - now, 60000);
+        const qint64 wait = qBound(qint64(1000), services[primary.key()].blocked(w->owner) - now, qint64(60000));
         report(w, -1, QStringLiteral("No authorized DNS Push service"), quint32(wait));
         w->zone.clear();
         w->alternatives.clear();
@@ -607,15 +628,18 @@ public:
             for(const auto &r : response.answerRecords) {
                 if(r.type == type && r.haveKnown && canonical(r.owner) == name && !r.address.isNull()
                    && !r.address.isMulticast() && services[w->resolving.key()].blocked(w->owner) <= clock.elapsed()) {
-                    w->resolving.host = r.address.toString();
-                    attach(w, w->resolving);
-                    return;
+                    if(!w->resolving.addresses.contains(r.address.toString()))
+                        w->resolving.addresses.append(r.address.toString());
                 }
             }
             if(type == QJDns::A) {
                 w->addressType = QJDns::Aaaa;
                 query(w, name, w->addressType);
             } else {
+                if(!w->resolving.addresses.isEmpty()) {
+                    w->resolving.host = w->resolving.addresses.takeFirst();
+                    w->alternatives.prepend(w->resolving);
+                }
                 next(w);
             }
             return;
@@ -657,7 +681,7 @@ public:
         });
         while(!targets.isEmpty()) {
             int total = 0;
-            for(const auto &r : qAsConst(targets)) {
+            for(const auto &r : targets) {
                 if(r.priority != targets.first().priority)
                     break;
                 total += r.weight;
@@ -679,7 +703,7 @@ public:
             if(!guard)
                 return;
             if(allowed)
-                w->alternatives.append(Endpoint { host, quint16(target.port), host });
+                w->alternatives.append(Endpoint { host, quint16(target.port), host, {} });
         }
         if(w->alternatives.isEmpty())
             discoveryFailed(w);
@@ -690,7 +714,7 @@ public:
 
 QJDnsPush::QJDnsPush(const QString &server, quint16 port, const QNetworkProxy &proxy, const QString &peerName,
                      DriverFactory factory, QObject *parent)
-    : QObject(parent), d(new Private(this, {server, port, peerName.isEmpty() ? server : peerName}, proxy, factory))
+    : QObject(parent), d(new Private(this, {server, port, peerName.isEmpty() ? server : peerName, {} }, proxy, factory))
 {
     qRegisterMetaType<Changes>("QJDnsPush::Changes");
 }
@@ -730,7 +754,7 @@ int QJDnsPush::subscribe(const QByteArray &owner, quint16 type, quint16 recordCl
        || !d->primary.port || d->primary.port == 53 || d->sequence == INT_MAX)
         return -1;
     Watch *w = nullptr;
-    for(auto *candidate : qAsConst(d->watches)) {
+    for(auto *candidate : d->watches) {
         if(candidate->owner == name && candidate->type == type && candidate->cls == recordClass) {
             w = candidate;
             break;

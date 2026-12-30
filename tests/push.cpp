@@ -123,6 +123,9 @@ private slots:
         emit d->plaintext(update());
         QCoreApplication::processEvents();
         QCOMPARE(batches.size(), 4);
+        // A partial length prefix must not mask the new 300 ms idle deadline.
+        emit d->plaintext(message(1, QByteArray::fromHex("0000012c00002710")) + char(0));
+        QTRY_VERIFY_WITH_TIMEOUT(!f.current(), 2500);
     }
 
     void retryAndResubscribe()
@@ -168,6 +171,86 @@ private slots:
         QCOMPARE(f.peers.size(), 1);
     }
 
+    void independentSubscriptions()
+    {
+        Factory f;
+        QJDnsPush push("192.0.2.1", 853, direct, "push.test", f.make());
+        QSignalSpy accepted(&push, &QJDnsPush::subscribed);
+        QSignalSpy batches(&push, &QJDnsPush::updated);
+        const int a = push.subscribe("one.test.", 1);
+        const int all = push.subscribe("one.test.", 255, 255);
+        const int unrelated = push.subscribe("other.test.", 1);
+        QVERIFY(push.subscribe("\\192.test.", 1) > 0);
+        QVERIFY(push.subscribe("\\224.test.", 1) > 0);
+        QTRY_VERIFY(f.current());
+        auto *d = f.current();
+        emit d->authenticated();
+        QTRY_COMPARE(d->writes.size(), 1);
+        emit d->plaintext(response(d->writes.first()));
+        QTRY_COMPARE(d->writes.size(), 6);
+        QSet<QByteArray> names;
+        QByteArray acks;
+        for(int i = 5; i > 0; --i) {
+            acks += response(d->writes.at(i));
+            names.insert(d->writes.at(i).mid(18, 2));
+        }
+        QVERIFY(names.contains(QByteArray::fromHex("01c0")));
+        QVERIFY(names.contains(QByteArray::fromHex("01e0")));
+        push.unsubscribe(unrelated);
+        emit d->plaintext(acks + update());
+        QTRY_COMPARE(accepted.size(), 4);
+        QTRY_COMPARE(batches.size(), 2);
+        QSet<int> ids;
+        for(const auto &batch : batches)
+            ids.insert(batch.first().toInt());
+        QCOMPARE(ids, QSet<int>({ a, all }));
+        QCOMPARE(f.peers.size(), 1);
+    }
+
+    void cancellationDuringDiscovery()
+    {
+        Factory f;
+        auto *backend = new QJDnsExternalTransport;
+        std::unique_ptr<QJDns> dns(QJDns::create(backend));
+        QVERIFY(dns);
+        QJDnsPush push("192.0.2.1", 853, direct, "recursive.test", f.make());
+        QVERIFY(push.enableDiscovery(dns.get(), [](const QByteArray &, const QString &, quint16) { return false; }));
+        int replacement = 0;
+        int requests = 0;
+        connect(backend, &QJDnsExternalTransport::queryRequested, this, [&]() { ++requests; });
+        connect(backend, &QJDnsExternalTransport::requestCancelled, this, [&]() {
+            if(!replacement)
+                replacement = push.subscribe("one.test.", 1);
+        });
+        const int id = push.subscribe("one.test.", 1);
+        QTRY_VERIFY(f.current());
+        emit f.current()->failed("no service");
+        QTRY_COMPARE(requests, 1);
+        push.unsubscribe(id);
+        QVERIFY(replacement > id);
+        QTRY_COMPARE(requests, 2);
+        push.unsubscribe(replacement);
+    }
+
+    void cancellationInSignal()
+    {
+        Factory f;
+        QJDnsPush push("192.0.2.1", 853, direct, "push.test", f.make());
+        QSignalSpy batches(&push, &QJDnsPush::updated);
+        connect(&push, &QJDnsPush::subscribed, &push, &QJDnsPush::unsubscribe);
+        QVERIFY(push.subscribe("one.test.", 1) > 0);
+        QTRY_VERIFY(f.current());
+        auto *d = f.current();
+        emit d->authenticated();
+        QTRY_COMPARE(d->writes.size(), 1);
+        emit d->plaintext(response(d->writes.first()));
+        QTRY_COMPARE(d->writes.size(), 2);
+        emit d->plaintext(response(d->writes.last()) + update());
+        QTRY_COMPARE(d->writes.size(), 3);
+        QCOMPARE(read16(d->writes.last(), 14), 66);
+        QCOMPARE(batches.size(), 0);
+    }
+
     void discovery()
     {
         Factory f;
@@ -185,6 +268,8 @@ private slots:
                 body = u16(0) + u16(0) + u16(8853) + QByteArray::fromHex("0470757368047465737400");
             else if(type == 1)
                 body = QByteArray::fromHex("c0000202");
+            else if(type == 28)
+                body = QByteArray::fromHex("20010db8000000000000000000000001");
             QByteArray reply = p;
             reply[2] = char(0x81);
             reply[3] = char(0x80);
@@ -207,10 +292,17 @@ private slots:
         QTRY_COMPARE(d->writes.size(), 2);
         emit d->plaintext(response(d->writes.last(), 11));
         QTRY_COMPARE(f.peers.size(), 2);
-        QCOMPARE(types, QList<int>({6, 33, 1}));
+        QCOMPARE(types, QList<int>({6, 33, 1, 28}));
         QCOMPARE(f.current()->host, QString("192.0.2.2"));
         QCOMPARE(f.current()->identity, QString("push.test"));
         QCOMPARE(f.current()->port, quint16(8853));
+        emit f.current()->failed("IPv4 unavailable");
+        QTRY_COMPARE(f.peers.size(), 3);
+        QCOMPARE(f.current()->host, QString("2001:db8::1"));
+        QCOMPARE(f.current()->identity, QString("push.test"));
+        emit f.current()->failed("IPv6 unavailable");
+        QTRY_COMPARE_WITH_TIMEOUT(f.peers.size(), 4, 3000);
+        QCOMPARE(f.current()->host, QString("192.0.2.2"));
         push.unsubscribe(id);
     }
 };

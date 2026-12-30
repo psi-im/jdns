@@ -210,8 +210,11 @@ public:
                     received.remove(0, data.size() + 2);
                     QVERIFY(data.size() >= 16);
                     const auto type = get16(data, 12);
-                    if(type == 66)
+                    if(type == 66) {
+                        // End the idle session after the final UNSUBSCRIBE.
+                        socket->write(QByteArray::fromHex("0018000030000000000000000000000100080000000000002710"));
                         continue;
+                    }
                     QByteArray ack = type == 1 ? data : data.left(12);
                     ack[2] = char(0xb0);
                     QByteArray out;
@@ -1077,6 +1080,7 @@ private slots:
                 QCOMPARE(operations.at(1), QJDnsPush::Remove);
                 QCOMPARE(server.subscriptions, 1);
                 push.unsubscribe(id);
+                QTRY_VERIFY_WITH_TIMEOUT(server.disconnected, 6000);
                 continue;
             }
             auto *transport = new QJDnsTlsTransport("127.0.0.1", server.serverPort(),
