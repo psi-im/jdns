@@ -80,6 +80,8 @@ int mdnsd_out(mdnsd d, jdns_packet_t **m, jdns_address_t **addr, unsigned short 
 struct mytimeval *mdnsd_sleep(mdnsd d, int writable);
 // Count probes only once a transport has accepted them.
 void mdnsd_probe_result(mdnsd d, const jdns_packet_t *m, int sent);
+// A blocked question is rebuilt using current cache contents on wakeup.
+void mdnsd_query_result(mdnsd d, const jdns_packet_t *m, int sent);
 //
 ////////////
 

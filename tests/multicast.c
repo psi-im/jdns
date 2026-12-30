@@ -22,6 +22,7 @@ typedef struct {
     int truncated_queries;
     int reads;
     int fail_writes;
+    int block_write_at;
     int last_destination_port;
     unsigned long last_destination;
     int source_port;
@@ -96,6 +97,10 @@ static int transmit_udp(jdns_session_t *s, void *app, int handle,
     (void)s;
     assert(handle == 7 && address != NULL);
     assert(size >= 12 && size <= (int)sizeof(f->sent));
+    if(f->block_write_at == f->sends + 1) {
+        f->block_write_at = 0;
+        return 0;
+    }
     if(f->fail_writes) {
         --f->fail_writes;
         return 0;
@@ -727,6 +732,54 @@ static void known_answers_span_datagrams(void)
     jdns_session_delete(s);
 }
 
+static void blocked_discovery(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int q;
+    cache_ptr(s, &f, 4, 0, 's');
+    q = jdns_query(s, service, JDNS_RTYPE_PTR);
+    assert(expect_ptr(s, 4, 's') == q);
+    f.fail_writes = 1;
+    f.now = 120;
+    jdns_step(s);
+    assert(!f.sends && !f.fail_writes);
+
+    f.now = 5000;
+    jdns_step(s);
+    assert(expect_ptr(s, 0, 's') == q);
+    jdns_set_handle_writable(s, 7);
+    jdns_step(s);
+    assert(f.sends == 1 && f.sent[5] == 1 && !f.sent_known);
+    f.now += 999;
+    jdns_step(s);
+    assert(f.sends == 1);
+    ++f.now;
+    jdns_step(s);
+    assert(f.sends == 2);
+    jdns_session_delete(s);
+}
+
+static void blocked_known_continuation(void)
+{
+    FakeNetwork f = {0};
+    jdns_session_t *s = new_multicast(&f);
+    int i;
+    for(i = 0; i < 24; ++i)
+        cache_ptr(s, &f, 120, 0, (char)('a' + i));
+    assert(jdns_query(s, service, JDNS_RTYPE_PTR) >= 0);
+    f.block_write_at = 2;
+    f.now = 120;
+    jdns_step(s);
+    assert(f.sends == 1 && f.truncated_queries == 1 && f.sent_known < 24);
+    f.now += 5;
+    jdns_set_handle_writable(s, 7);
+    jdns_step(s);
+    assert(f.sends >= 2 && f.truncated_queries == f.sends - 1);
+    assert(f.sent[5] == 0 && f.sent_known == 24);
+    jdns_session_delete(s);
+}
+
 static void full_cache_recovers_after_expiry(void)
 {
     FakeNetwork f = {0};
@@ -854,6 +907,8 @@ int main(void)
     discovery_retry_and_timer_selection();
     known_answers_are_reencoded();
     known_answers_span_datagrams();
+    blocked_discovery();
+    blocked_known_continuation();
     full_cache_recovers_after_expiry();
     query_reuse_cancel_and_probe();
     malformed_multicast_and_shutdown();

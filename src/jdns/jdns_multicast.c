@@ -273,8 +273,6 @@ void _multicast_cancel(jdns_session_t *s, int req_id)
             // if no one else is depending on this request, then take action
             if(q->req_ids_count == 0)
             {
-                if(s->mdns_pending && !s->mdns_pending->opts.qr)
-                    invalidate_pending(s, q->qname, q->qtype);
                 mdnsd_query(s->mdns, (char *)q->qname, q->qtype, NULL, 0);
                 list_remove(s->queries, q);
             }
@@ -736,6 +734,8 @@ int jdns_step_multicast(jdns_session_t *s)
                 _debug_line(s, "outgoing packet export error, not sending");
                 if(!packet->opts.qr && packet->authorityRecords->count)
                     mdnsd_probe_result(s->mdns, packet, 0);
+                else if(!packet->opts.qr)
+                    mdnsd_query_result(s->mdns, packet, 1); // skip unencodable packet
                 jdns_address_delete(addr);
                 jdns_packet_delete(packet);
                 continue;
@@ -751,15 +751,21 @@ int jdns_step_multicast(jdns_session_t *s)
         if(!s->datagram.transport_write(s, s->cb.app, s->handle, s->mdns_destination,
                                         s->mdns_port, packet->raw_data, packet->raw_size))
         {
-            // Regenerate unsent proposals on wakeup. Their owner or
-            // contents can change while output is blocked.
-            if(!packet->opts.qr && packet->authorityRecords->count)
+            // Rebuild unsent questions and proposals on wakeup. Their
+            // subscriptions, Known Answers and lifetimes may have changed.
+            if(!packet->opts.qr)
+            {
+                if(!packet->authorityRecords->count)
+                    mdnsd_query_result(s->mdns, packet, 0);
                 clear_pending(s);
+            }
             s->handle_writable = 0;
             break;
         }
         if(!packet->opts.qr && packet->authorityRecords->count)
             mdnsd_probe_result(s->mdns, packet, 1);
+        else if(!packet->opts.qr)
+            mdnsd_query_result(s->mdns, packet, 1);
         clear_pending(s);
     }
 

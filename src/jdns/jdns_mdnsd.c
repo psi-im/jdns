@@ -131,6 +131,7 @@ struct mdnsd_struct
     char shutdown;
     uint64_t next_expiry;
     struct cached *known; // pending Known-Answer list, borrowed from cache
+    struct cached *continuation; // restore this cursor if the write blocks
     struct mytimeval now, sleep, pause, publish;
     uint64_t conflicts[15], probe_not_before;
     unsigned int next_conflict;
@@ -1312,9 +1313,12 @@ static int _q_out(mdnsd d, jdns_packet_t *m)
     struct query *q;
     uint64_t now = _tv_ms(d->now);
     int budget = d->frame - 12;
+    d->continuation = d->known;
     if(d->known)
     {
         _q_known(d, m, budget);
+        if(!m->answerRecords->count)
+            d->continuation = NULL;
         return m->answerRecords->count;
     }
 
@@ -1343,13 +1347,6 @@ static int _q_out(mdnsd d, jdns_packet_t *m)
         struct query *any;
         if(!q->sending)
             continue;
-        if(q->nexttry <= now)
-        {
-            q->nexttry = now + q->retry_ms;
-            q->retry_ms = q->retry_ms * 2 < MAX_RETRY_MS ? q->retry_ms * 2 : MAX_RETRY_MS;
-        }
-        q->not_before = now + 1000;
-        q->deadline = 0;
 
         // A single ANY question already covers the matching exact type.
         any = _q_next(d, 0, q->name, QTYPE_ANY);
@@ -1357,6 +1354,43 @@ static int _q_out(mdnsd d, jdns_packet_t *m)
             continue;
 
         _a_copyq(m->questions, (unsigned char *)q->name, (unsigned short)q->type, (unsigned short)d->class);
+        while((c = _c_next(d, c, q->name, q->type)))
+            if(_c_known_ttl(c, now))
+            {
+                c->known_next = d->known;
+                d->known = c;
+            }
+    }
+    _q_known(d, m, budget);
+    return m->questions->count;
+}
+
+void mdnsd_query_result(mdnsd d, const jdns_packet_t *m, int sent)
+{
+    struct query *q;
+    uint64_t now;
+    if(!sent)
+        d->known = d->continuation;
+    d->continuation = NULL;
+    if(!sent || !m->questions->count)
+        return;
+
+    // Discovery backoff and refresh windows start at the actual send time.
+    // An ANY question also advances each exact subscription it covered.
+    mygettimeofday(d, &d->now);
+    now = _tv_ms(d->now);
+    for(q = d->qlist; q; q = q->list)
+    {
+        struct cached *c = 0;
+        if(!q->sending)
+            continue;
+        if(q->nexttry <= now)
+        {
+            q->nexttry = now + q->retry_ms;
+            q->retry_ms = q->retry_ms * 2 < MAX_RETRY_MS ? q->retry_ms * 2 : MAX_RETRY_MS;
+        }
+        q->not_before = now + 1000;
+        q->deadline = 0;
         while((c = _c_next(d, c, q->name, q->type)))
         {
             if(c->refresh <= now)
@@ -1369,15 +1403,8 @@ static int _q_out(mdnsd d, jdns_packet_t *m)
                 } while(c->refresh <= now);
                 _q_changed(d, c, 0);
             }
-            if(_c_known_ttl(c, now))
-            {
-                c->known_next = d->known;
-                d->known = c;
-            }
         }
     }
-    _q_known(d, m, budget);
-    return m->questions->count;
 }
 
 static int probe_out(mdnsd d, jdns_packet_t *m)
