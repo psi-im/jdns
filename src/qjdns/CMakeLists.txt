@@ -6,6 +6,7 @@ set(qjdns_MOC_HDRS
     "${JDNS_INCLUDEDIR}/qjdnsmulticast.h"
     "${JDNS_INCLUDEDIR}/qjdns_querytransport.h"
     "${JDNS_INCLUDEDIR}/qjdns_externaltransport.h"
+    "${JDNS_INCLUDEDIR}/qjdns_tlstransport.h"
     qjdns_p.h
     qjdns_datagramtransport_p.h
     qjdns_tcpstream_p.h
@@ -35,6 +36,7 @@ set(qjdns_PUBLIC_HEADERS
     "${JDNS_INCLUDEDIR}/qjdns_tcptransport.h"
     "${JDNS_INCLUDEDIR}/qjdns_httptransport.h"
     "${JDNS_INCLUDEDIR}/qjdns_externaltransport.h"
+    "${JDNS_INCLUDEDIR}/qjdns_tlstransport.h"
 )
 
 set(qjdns_HEADERS

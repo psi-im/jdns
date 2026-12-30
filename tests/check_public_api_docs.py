@@ -33,6 +33,9 @@ PUBLIC = {
         "startRequest", "cancelRequest", "completeRequest", "failRequest",
         "queryRequested", "requestCancelled",
     ],
+    "include/jdns/qjdns_tlstransport.h": [
+        "QJDnsTlsTransport", "start", "writePlain", "abort", "authenticated", "plaintext", "failed",
+    ],
     "include/jdns/qjdns_tcptransport.h": [
         "QJDnsTcpTransport", "~QJDnsTcpTransport", "setTimeout",
         "startRequest", "cancelRequest",
@@ -72,7 +75,7 @@ for relative, names in PUBLIC.items():
         if relative.endswith("/jdns.h") and name in C_CALLBACKS:
             continue
         symbol = re.escape(name)
-        match = re.search(r"(?<![\w])" + symbol + r"\s*\(([^;{}()]*)\)", source)
+        match = re.search(r"(?<![\w])" + symbol + r"\s*\(([^;()]*)\)", source)
         if not match:
             errors.append(f"{relative}: declaration for {name} not found")
             continue

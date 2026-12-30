@@ -3,19 +3,81 @@
  * Copyright (C) 2026 Psi contributors
  * Licensed under the MIT license (see COPYING).
  */
-#include "qjdns_tcptransport.h"
+#include "qjdns_tlstransport.h"
 #include "qjdns_tcpstream_p.h"
 #include "qjdns_externaltransport.h"
 #include "qjdns_wire_p.h"
 
 #include <QAbstractSocket>
 #include <QHash>
+#ifndef QT_NO_SSL
+#include <QSslSocket>
+#endif
 
 namespace {
-void append16(QByteArray *out, quint16 value)
+QByteArray frame(const QByteArray &query)
 {
-    out->append(char(value >> 8));
-    out->append(char(value & 0xff));
+    QByteArray data;
+    data.reserve(query.size() + 2);
+    data.append(char(query.size() >> 8));
+    data.append(char(query.size() & 0xff));
+    data += query;
+    return data;
+}
+
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+constexpr auto socketErrorSignal = &QAbstractSocket::errorOccurred;
+#else
+constexpr auto socketErrorSignal = static_cast<void (QAbstractSocket::*)(QAbstractSocket::SocketError)>(&QAbstractSocket::error);
+#endif
+
+#ifndef QT_NO_SSL
+class QtTlsDriver final : public QJDnsTlsDriver
+{
+public:
+    using QJDnsTlsDriver::QJDnsTlsDriver;
+
+    void start(const QString &server, quint16 port, const QString &peerName, const QNetworkProxy &proxy) override
+    {
+        socket.setProxy(proxy);
+        socket.setPeerVerifyMode(QSslSocket::VerifyPeer);
+        socket.setProtocol(QSsl::TlsV1_2OrLater);
+        socket.setReadBufferSize(QJDnsWire::MaxMessageSize + 2);
+        connect(&socket, &QSslSocket::encrypted, this, &QJDnsTlsDriver::authenticated);
+        connect(&socket, &QSslSocket::readyRead, this, [this]() { emit plaintext(socket.readAll()); });
+        connect(&socket, socketErrorSignal, this, [this]() { emit failed(socket.errorString()); });
+        connect(&socket, &QSslSocket::disconnected, this, [this]() {
+            emit failed(QStringLiteral("DNS-over-TLS connection closed prematurely"));
+        });
+        socket.connectToHostEncrypted(server, port, peerName);
+    }
+
+    void writePlain(const QByteArray &data) override
+    {
+        if(!socket.isEncrypted() || socket.write(data) != data.size())
+            emit failed(QStringLiteral("Could not queue DNS-over-TLS request"));
+    }
+
+    void abort() override
+    {
+        socket.disconnect(this);
+        socket.abort();
+    }
+
+private:
+    QSslSocket socket;
+};
+#endif
+
+QJDnsTlsDriver *qtTlsDriver(QObject *parent)
+{
+#ifndef QT_NO_SSL
+    if(QSslSocket::supportsSsl())
+        return new QtTlsDriver(parent);
+#else
+    Q_UNUSED(parent);
+#endif
+    return nullptr;
 }
 }
 
@@ -26,6 +88,8 @@ public:
     QString server;
     quint16 port = 0;
     QNetworkProxy proxy;
+    QString peerName;
+    QJDnsTlsTransport::DriverFactory driverFactory;
     QHash<int, QJDnsTcpStream *> requests;
 };
 
@@ -44,6 +108,14 @@ QJDnsTcpTransport::QJDnsTcpTransport(const QString &server, quint16 port,
     connect(d->core, &QJDnsQueryTransport::responseReady, this, &QJDnsQueryTransport::responseReady);
     connect(d->core, &QJDnsQueryTransport::failed, this, &QJDnsQueryTransport::failed);
     connect(d->core, &QJDnsQueryTransport::debugLine, this, &QJDnsQueryTransport::debugLine);
+}
+
+QJDnsTlsTransport::QJDnsTlsTransport(const QString &server, quint16 port, const QNetworkProxy &proxy,
+                                     const QString &peerName, DriverFactory factory, QObject *parent)
+    : QJDnsTcpTransport(server, port, proxy, parent)
+{
+    d->peerName = peerName.isEmpty() ? server : peerName;
+    d->driverFactory = factory ? factory : qtTlsDriver;
 }
 
 QJDnsTcpTransport::~QJDnsTcpTransport()
@@ -91,8 +163,8 @@ void QJDnsTcpTransport::finishDns(int id, const QByteArray &response, const QStr
 
 void QJDnsTcpTransport::submitDns(int id, const QByteArray &packet)
 {
-    if(d->server.isEmpty() || !d->port) {
-        d->core->failRequest(id, QStringLiteral("DNS-over-TCP server and port are required"));
+    if(d->server.isEmpty() || !d->port || (d->driverFactory && d->port == 53)) {
+        d->core->failRequest(id, QStringLiteral("Invalid DNS stream endpoint"));
         return;
     }
     if(packet.size() < 12 || packet.size() > QJDnsWire::MaxMessageSize) {
@@ -102,67 +174,105 @@ void QJDnsTcpTransport::submitDns(int id, const QByteArray &packet)
 
     auto *stream = new QJDnsTcpStream(this);
     d->requests.insert(id, stream);
-    stream->setProxy(d->proxy);
     connect(stream, &QJDnsTcpStream::finished, this,
             [this, id](const QByteArray &response, const QString &error) {
         finishDns(id, response, error);
     });
-    stream->start(d->server, d->port, packet, QJDnsWire::MaxMessageSize);
+    if(d->driverFactory) {
+        stream->startTls(d->driverFactory(stream), d->server, d->port, d->peerName,
+                         d->proxy, packet, QJDnsWire::MaxMessageSize);
+    } else {
+        stream->start(d->server, d->port, packet, QJDnsWire::MaxMessageSize, {}, d->proxy);
+    }
 }
 
 void QJDnsTcpStream::cancel()
 {
-    disconnect(this);
+    cancelled = true;
     disconnect(parent());
-    abort();
+    if(tls) {
+        tls->disconnect(this);
+        tls->abort();
+    }
+    if(socket) {
+        socket->disconnect(this);
+        socket->abort();
+    }
     deleteLater();
 }
 
-void QJDnsTcpStream::start(const QString &server, quint16 port, const QByteArray &query,
-                           int responseLimit, const QHostAddress &bindAddress)
+void QJDnsTcpStream::startTls(QJDnsTlsDriver *driver, const QString &server, quint16 port,
+                              const QString &peerName, const QNetworkProxy &proxy,
+                              const QByteArray &query, int responseLimit)
 {
-    // Keep the UDP interface choice even when opening a separate TCP socket.
-    if(!bindAddress.isNull() && bindAddress != QHostAddress::Any && bindAddress != QHostAddress::AnyIPv4
-       && bindAddress != QHostAddress::AnyIPv6 && !bind(bindAddress, 0))
-    {
-        emit finished({}, QStringLiteral("Cannot bind DNS-over-TCP socket: %1").arg(errorString()));
+    if(!driver) {
+        emit finished({}, QStringLiteral("DNS-over-TLS driver unavailable"));
         return;
     }
-    setReadBufferSize(responseLimit + 2);
-    connect(this, &QTcpSocket::connected, this, [this, query]() {
-        QByteArray framed;
-        append16(&framed, quint16(query.size()));
-        framed += query;
-        if(write(framed) != framed.size())
-            emit finished({}, QStringLiteral("Could not queue complete DNS-over-TCP request"));
+    tls = driver;
+    connect(tls, &QJDnsTlsDriver::authenticated, this, [this, query]() {
+        if(cancelled || authenticated)
+            return;
+        authenticated = true;
+        tls->writePlain(frame(query));
     });
-
-    connect(this, &QTcpSocket::readyRead, this, [this, responseLimit]() {
-        received += readAll();
-        if(received.size() > responseLimit + 2) {
-            emit finished({}, QStringLiteral("DNS-over-TCP response exceeds size limit"));
+    connect(tls, &QJDnsTlsDriver::plaintext, this, [this, responseLimit](const QByteArray &data) {
+        if(!authenticated) {
+            emit finished({}, QStringLiteral("Unauthenticated DNS-over-TLS data"));
             return;
         }
-        if(expected == -1 && received.size() >= 2) {
-            expected = QJDnsWire::read16(received, 0);
-            if(expected < 12 || expected > responseLimit) {
-                emit finished({}, QStringLiteral("Invalid DNS-over-TCP frame length"));
-                return;
-            }
-        }
-        if(expected != -1 && received.size() >= expected + 2)
-            emit finished(received.mid(2, expected), {});
+        receive(data, responseLimit);
     });
-#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-    connect(this, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError) {
-#else
-    connect(this, static_cast<void (QAbstractSocket::*)(QAbstractSocket::SocketError)>(&QAbstractSocket::error),
-            this, [this](QAbstractSocket::SocketError) {
-#endif
-        emit finished({}, QStringLiteral("DNS-over-TCP socket: %1").arg(errorString()));
+    connect(tls, &QJDnsTlsDriver::failed, this, [this](const QString &error) {
+        emit finished({}, error.isEmpty() ? QStringLiteral("DNS-over-TLS failure") : error);
     });
-    connect(this, &QTcpSocket::disconnected, this, [this]() {
+    tls->start(server, port, peerName, proxy);
+}
+
+void QJDnsTcpStream::start(const QString &server, quint16 port, const QByteArray &query,
+                           int responseLimit, const QHostAddress &bindAddress, const QNetworkProxy &proxy)
+{
+    socket = new QTcpSocket(this);
+    socket->setProxy(proxy);
+    // Keep the UDP interface choice even when opening a separate TCP socket.
+    if(!bindAddress.isNull() && bindAddress != QHostAddress::Any && bindAddress != QHostAddress::AnyIPv4
+       && bindAddress != QHostAddress::AnyIPv6 && !socket->bind(bindAddress, 0))
+    {
+        emit finished({}, QStringLiteral("Cannot bind DNS-over-TCP socket: %1").arg(socket->errorString()));
+        return;
+    }
+    socket->setReadBufferSize(responseLimit + 2);
+    connect(socket, &QTcpSocket::connected, this, [this, query]() {
+        const auto framed = frame(query);
+        if(socket->write(framed) != framed.size())
+            emit finished({}, QStringLiteral("Could not queue complete DNS-over-TCP request"));
+    });
+    connect(socket, &QTcpSocket::readyRead, this, [this, responseLimit]() {
+        receive(socket->readAll(), responseLimit);
+    });
+    connect(socket, socketErrorSignal, this, [this]() {
+        emit finished({}, QStringLiteral("DNS-over-TCP socket: %1").arg(socket->errorString()));
+    });
+    connect(socket, &QTcpSocket::disconnected, this, [this]() {
         emit finished({}, QStringLiteral("DNS-over-TCP connection closed before receiving a complete response"));
     });
-    connectToHost(server, port);
+    socket->connectToHost(server, port);
+}
+
+void QJDnsTcpStream::receive(const QByteArray &data, int responseLimit)
+{
+    if(data.size() > responseLimit + 2 - received.size()) {
+        emit finished({}, QStringLiteral("DNS stream response exceeds size limit"));
+        return;
+    }
+    received += data;
+    if(expected == -1 && received.size() >= 2) {
+        expected = QJDnsWire::read16(received, 0);
+        if(expected < 12 || expected > responseLimit) {
+            emit finished({}, QStringLiteral("Invalid DNS stream frame length"));
+            return;
+        }
+    }
+    if(expected != -1 && received.size() >= expected + 2)
+        emit finished(received.mid(2, expected), {});
 }

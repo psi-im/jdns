@@ -14,6 +14,7 @@ under the MIT license.
 | DNS resolution engine | DNS wire encoding/decoding, CNAME traversal, TTL caching/expiration and coalescing of identical concurrent queries. |
 | Multicast DNS | mDNS queries, ongoing discovery, record publication, updates and conflict handling using the bundled `mdnsd` engine. |
 | UDP | Built-in datagram transport for conventional DNS and mDNS. QJDns retries truncated ordinary unicast replies over TCP to the same endpoint. |
+| DNS over TLS | `QJDnsTlsTransport` uses Qt Network by default or an application-provided TLS driver. |
 | DNS over TCP | `QJDnsTcpTransport` implements DNS-over-TCP framing (RFC 7766), with explicit Qt proxy configuration, including SOCKS5. |
 | DNS over HTTPS | `QJDnsHttpTransport` implements RFC 8484 using Qt Network. **HTTPS is required**; plain HTTP and redirects are rejected. Its `QNetworkAccessManager` may be supplied or internally owned. |
 | Custom backends | `QJDnsExternalTransport` passes complete DNS wire requests to an application-owned asynchronous backend (for example, a custom HTTP/TLS stack). |
@@ -99,6 +100,7 @@ DNS configuration (UDP on desktop, the platform resolver on Android):
 ```cpp
 QJDns *system = QJDns::create(parent);
 QJDns *https = QJDns::create(QUrl("https://cloudflare-dns.com/dns-query"), parent);
+QJDns *dot = QJDns::create(QUrl("tls://dns.example.org"), parent);
 QJDns *tcp = QJDns::create(QUrl("tcp://1.1.1.1"),
     QNetworkProxy(QNetworkProxy::Socks5Proxy, "127.0.0.1", 9050), parent);
 QJDns *customHttp = QJDns::create(QUrl("https://example.org/dns-query"), nam, parent);
@@ -112,10 +114,47 @@ caller-owned and must outlive outstanding requests. The transport factory
 **always takes ownership**, including on failure. Its transport must be a
 fresh heap object, not shared with another resolver.
 
-Only HTTPS and TCP URLs are accepted. User information, fragments, port zero,
-and TCP paths/queries are rejected; HTTPS paths and queries are preserved.
+Only HTTPS, TLS and TCP URLs are accepted. User information, fragments, port zero,
+and TCP/TLS paths/queries are rejected; HTTPS paths and queries are preserved.
 There is no implicit local DNS fallback after a remote failure. Qt may resolve
 the resolver endpoint's hostname locally unless its proxy handles that lookup.
+
+### DNS over TLS and driver injection
+
+`tls://host[:port]` selects authenticated DNS over TLS (RFC 7858). The default
+port is 853. Port 53 is rejected. The Qt Network driver requires TLS 1.2 or
+later and verifies the certificate chain and the resolver identity. Each query
+opens a new connection. A missing driver, handshake failure or timeout ends
+the request without retrying over plaintext.
+
+To avoid a bootstrap lookup, pass an IP destination and a separate certificate
+name. Omit the factory for Qt Network. The [QCA 3.5 example](examples/qca_tls_driver.h)
+belongs in the application, which links QCA and keeps a `QCA::Initializer`
+alive for the lifetime of its resolvers. JDNS has no QCA build or runtime
+dependency.
+
+```cpp
+#include <qjdns.h>
+#include <qjdns_tlstransport.h>
+#include "qca_tls_driver.h"
+
+QJDns *createResolver(QObject *parent)
+{
+    auto factory = [](QObject *owner) -> QJDnsTlsDriver * {
+        if (!QCA::isSupported("tls"))
+            return nullptr;
+        return new QcaTlsDriver(owner);
+    };
+    return QJDns::create(new QJDnsTlsTransport("192.0.2.1", 853,
+        QNetworkProxy(QNetworkProxy::NoProxy), "dns.example.org", factory), parent);
+}
+```
+
+Replace the example address and name with the resolver's actual endpoint.
+Each factory call must create a new driver on the caller's thread with the
+supplied parent. The driver enforces proxy and authentication policy, emits
+`authenticated()` after verification and delivers decrypted fragments via
+`plaintext()`. JDNS owns DNS framing, request matching, cancellation and timeout.
 
 ### Complete example: resolve an A record via HTTPS
 
@@ -187,7 +226,7 @@ multicast discovery/publication continues through `QJDnsSharedRequest` with a
 
 Unreleased `setQueryTransport()`, `setDatagramTransport()` and `init(mode)`
 were replaced by the factories. The datagram transport is now private; public
-query transports remain available for TCP, HTTPS and external backends.
+query transports remain available for TCP, TLS, HTTPS and external backends.
 Version 3.0 uses SOVERSION 3 and same-major CMake package compatibility.
 The additive multicast convenience API below is new in 3.1.
 

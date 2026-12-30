@@ -29,6 +29,7 @@
 #include "qjdns_querytransport.h"
 #include "qjdns_httptransport.h"
 #include "qjdns_tcptransport.h"
+#include "qjdns_tlstransport.h"
 #include "qjdns_tcpstream_p.h"
 #include "qjdnsshared.h"
 #include <memory>
@@ -938,7 +939,10 @@ bool validResolverUrl(const QUrl &url)
         return false;
     if(url.scheme() == QLatin1String("https"))
         return true;
-    return url.scheme() == QLatin1String("tcp") && url.path().isEmpty() && !url.hasQuery();
+    if(url.scheme() == QLatin1String("tls") && url.port() == 53)
+        return false;
+    return (url.scheme() == QLatin1String("tcp") || url.scheme() == QLatin1String("tls"))
+        && url.path().isEmpty() && !url.hasQuery();
 }
 }
 
@@ -957,6 +961,8 @@ QJDns *QJDns::create(const QUrl &server, const QNetworkProxy &proxy, QObject *pa
         transport->networkAccessManager()->setProxy(proxy);
         return create(transport, parent);
     }
+    if(server.scheme() == QLatin1String("tls"))
+        return create(new QJDnsTlsTransport(server.host(QUrl::FullyEncoded), quint16(server.port(853)), proxy), parent);
     return create(new QJDnsTcpTransport(server.host(QUrl::FullyEncoded), quint16(server.port(53)), proxy), parent);
 }
 

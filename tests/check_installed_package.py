@@ -9,6 +9,7 @@ qt = int(sys.argv[2])
 prefix = pathlib.Path(sys.argv[1]).resolve()
 assert not (prefix / 'include/jdns/qjdns_datagramtransport.h').exists()
 assert (prefix / 'include/jdns/qjdnsmulticast.h').is_file()
+assert (prefix / "include/jdns/qjdns_tlstransport.h").is_file()
 
 # The Qt wrapper calls C APIs introduced in the same release.
 pc_path = os.pathsep.join([str(prefix / 'lib/pkgconfig'), os.getenv('PKG_CONFIG_PATH', '')])
