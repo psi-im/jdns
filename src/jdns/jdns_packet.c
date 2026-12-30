@@ -120,7 +120,9 @@ void jdns_packet_label_delete(jdns_packet_label_t *a)
 static int getoffset(const unsigned char *str, int refsize, int *hopsleft)
 {
     unsigned short int x;
-    if(*hopsleft <= 0)
+    // RFC 1035 section 4.1.4: only 11xxxxxx starts a pointer.
+    // Both readlabel and matchlabel route every non-ordinary label here.
+    if((str[0] & 0xc0) != 0xc0 || *hopsleft <= 0)
         return -1;
     --(*hopsleft);
     x = str[0] & 0x3f;
@@ -255,10 +257,6 @@ error:
 static int matchlabel(const unsigned char *a, int asize, const unsigned char *b, int bsize, const unsigned char *ref, int refsize, int ahopsleft, int bhopsleft)
 {
     int n, alen, blen, offset;
-
-    // same pointer?
-    if(a == b)
-        return 1;
 
     if(asize < 1 || bsize < 1)
         return 0;
@@ -954,6 +952,22 @@ skip:
 error:
     jdns_packet_delete(tmp);
     return 0;
+}
+
+// Only deliver complete declared sections to the resolver. TC may be set
+// on a well-formed packet, e.g. a multipacket mDNS known-answer list.
+int jdns_packet_import_complete(jdns_packet_t **a, const unsigned char *data, int size)
+{
+    jdns_packet_t *packet;
+    if(!jdns_packet_import(&packet, data, size))
+        return 0;
+    if(!packet->fully_parsed)
+    {
+        jdns_packet_delete(packet);
+        return 0;
+    }
+    *a = packet;
+    return 1;
 }
 
 int jdns_packet_export(jdns_packet_t *a, int maxsize)

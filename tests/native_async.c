@@ -209,6 +209,10 @@ static void invalid_answer(int kind)
     if(kind == 3) reply[13] ^= 1; /* different QNAME */
     if(kind == 4) reply[f.sent_length - 1] = 3; /* CH class instead of IN */
     if(kind == 5) reply[5] = 2; /* invalid DNS question count */
+    if(kind == 6) reply[f.sent_length] = 0x40; /* unsupported extended label */
+    if(kind == 7) reply[f.sent_length] = 0x80; /* reserved label */
+    if(kind == 8) reply[2] |= 0x08; /* not a standard query response */
+    if(kind == 9) reply[11] = 1; /* declared additional record missing */
     assert(!jdns_async_complete(s, f.sent_id, reply, len));
     assert(take_event(s, id, JDNS_STATUS_ERROR));
     assert(f.sends == 1 && f.cancels == 0);
@@ -412,6 +416,10 @@ int main(void)
     invalid_answer(3);
     invalid_answer(4);
     invalid_answer(5);
+    invalid_answer(6);
+    invalid_answer(7);
+    invalid_answer(8);
+    invalid_answer(9);
     nxdomain();
     cname_chain();
     shutdown_cancels();
