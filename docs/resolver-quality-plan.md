@@ -39,9 +39,8 @@ Use a private implementation for additional clock, cache and endpoint state.
 
 ## Implementation and validation record
 
-The changes are split for review. Apply #45 before #48, then #49.
-Apply #50 and #51 in either order after #49.
-The address parser in #47 and the CI change in #46 are independent.
+PR #52 integrates #45 through #51 on `pre-3.2` for review against master.
+The integrated tests include the follow-up fixes below.
 
 | Work | Implementation | Regression checks |
 | --- | --- | --- |
@@ -49,7 +48,7 @@ The address parser in #47 and the CI change in #46 are independent.
 | 2 | #48, #50 | Whole RRsets, remaining TTL, alias chains, SOA scope, negative expiry, supplementary data isolation, UDP truncation, fragmented TCP frames, timeout, cancellation and failover |
 | 3 | #48, #49 | Both 32-bit tick crossings, long idle, long TTL, bounded cache, refresh, rescue and expiry |
 | 4 | #48, #49, #51 | Exact and ANY subscriptions, simultaneous probes, compressed targets, re-probe, cancellations, blocked writes, QU/QM, legacy SRV, IPv4/IPv6 and multi-packet Known Answers |
-| 5 | #46 and per-PR CI | Static/shared CTest, Qt transport tests, sanitizers and installed C API comparison |
+| 5 | #46, #52 and per-PR CI | Static/shared CTest, Qt transport tests, sanitizers, installed API comparison and Iris integration |
 | 6 | Deferred | Version, release and Iris update require separate approval |
 
 On Linux, the combined sources were tested in Debug and Release with static
@@ -59,8 +58,43 @@ add a separate callback table and one function, `jdns_set_tcp_fallback`.
 Existing structures and signatures are unchanged. Three test programs built
 against the old SDK also passed with the new shared library. Some internal
 symbols visible in ELF changed. Only declarations in installed headers are public.
-The local sandbox restricts loopback sockets and LeakSanitizer. Use the
-GitHub Actions Qt 5/6 and Clang sanitizer jobs for those checks.
+The locally restricted environment allows direct loopback connections but
+denies interface enumeration via netlink and LeakSanitizer under ptrace.
+Use the GitHub Actions Qt 5/6, Iris and Clang sanitizer jobs for these checks.
+
+### Integrated review
+
+- A direct query for a CNAME target has its own lifetime. Following an
+  alias may issue one extra request for that target. Cancellation of the
+  parent leaves the direct client active, and vice versa.
+- A complete response from another contacted UDP endpoint can win during
+  a TCP retry. Cancel that stream and reject late completions. Discard
+  blocked datagrams when a request is cancelled or follows an alias.
+- Preserve a pending NXDOMAIN across another server's timeout. Count the
+  negative TTL from receipt and discard pending denials on server removal.
+- Keep Authority and Additional in the Qt wire response. Neither section
+  supplies cached answers for subsequent independent lookups.
+- Reject nameserver changes on multicast sessions. Stop accepting new
+  requests at shutdown and allow clients to release their handles safely.
+- Canonicalize escaped publication names and targets before comparison.
+  Schedule announcements independently from accepted writes and rebuild
+  blocked output from current subscriptions and publications.
+- Recheck contested established records. Suppress duplicate publication
+  success events on interface resets and discard obsolete queued successes.
+- During the one-second deletion grace period, a new subscriber must not
+  see a withdrawn TXT or SRV value. Track the subscription boundary so a
+  rescue only reaches clients that missed the original record. This also
+  prevents stale display names on an Iris link-local reconnect.
+
+The Qt workflow builds a pinned Iris checkout using
+`FETCHCONTENT_SOURCE_DIR_IRIS_JDNS` to select the JDNS source under review.
+It runs `net_remotedns`, `linklocal_stream` and `linklocal_service` without
+changing the dependency lock in Iris.
+
+Package the new QJDns wrapper together with its C library. Previous client
+binaries can use the new library, but the new wrapper requires the added
+symbol. Select a new version before distributing either component so that
+the CMake and pkg-config minimum versions distinguish it from 3.1.4.
 
 ### Observable changes and scope
 
