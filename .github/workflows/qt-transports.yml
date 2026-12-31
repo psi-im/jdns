@@ -211,15 +211,29 @@ jobs:
           version: ${{ matrix.qt }}
           arch: ${{ matrix.arch }}
           cache: true
+      - name: Resolve SDK version
+        id: sdk
+        shell: pwsh
+        run: |
+          $version = cmake -P cmake/modules/JDnsVersion.cmake
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$version" >> $env:GITHUB_OUTPUT
       - name: Configure
         run: >-
           cmake -S . -B build -G Ninja
+          "-DJDNS_VERSION=${{ steps.sdk.outputs.version }}"
           -D BUILD_QJDNS=ON
           -D JDNS_BUILD_TESTS=ON
           -D BUILD_JDNS_TOOL=OFF
           -D JDNS_QT_MAJOR_VERSION=${{ matrix.major }}
           -D JDNS_ENABLE_INSTALL=OFF
           -D CMAKE_BUILD_TYPE=Debug
+      - name: Verify dotted version passed through PowerShell
+        shell: pwsh
+        run: |
+          if ((Get-Content -Raw build/jdns-version.txt).Trim() -ne "${{ steps.sdk.outputs.version }}") {
+            throw "PowerShell did not pass the complete SDK version"
+          }
       - name: Build
         run: cmake --build build --parallel 3
       - name: Test
