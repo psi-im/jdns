@@ -91,7 +91,7 @@ jobs:
       options: --privileged
     steps:
       - name: Install archive validation tools
-        run: dnf -y install git tar gzip rpm-build rpmdevtools redhat-rpm-config cmake-rpm-macros mock mock-core-configs rpmlint shadow-utils util-linux
+        run: dnf -y install git cmake tar gzip rpm-build rpmdevtools redhat-rpm-config cmake-rpm-macros mock mock-core-configs rpmlint shadow-utils util-linux
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -101,8 +101,9 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          spec=packaging/fedora/jdns.spec
-          version=$(rpmspec -q --srpm --qf '%{version}' "$spec")
+          spec="$RUNNER_TEMP/jdns.spec"
+          version=$(cmake -P cmake/modules/JDnsVersion.cmake)
+          sed "s/@JDNS_VERSION@/$version/g" packaging/fedora/jdns.spec.in > "$spec"
           tag="v$version"
           git rev-parse --verify "refs/tags/$tag^{commit}"
           out="$RUNNER_TEMP/archive-fedora"

@@ -52,15 +52,18 @@ jobs:
     container: fedora:rawhide
     steps:
       - name: Bootstrap RPM environment
-        run: dnf -y install git tar gzip rpm-build rpmdevtools rpmlint dnf-plugins-core redhat-rpm-config
+        run: dnf -y install git cmake tar gzip rpm-build rpmdevtools rpmlint dnf-plugins-core redhat-rpm-config
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - name: Build and inspect packages
         shell: bash
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          spec=packaging/fedora/jdns.spec
-          version=$(rpmspec -q --srpm --qf '%{version}' "$spec")
+          spec="$RUNNER_TEMP/jdns.spec"
+          version=$(cmake -P cmake/modules/JDnsVersion.cmake)
+          sed "s/@JDNS_VERSION@/$version/g" packaging/fedora/jdns.spec.in > "$spec"
           mkdir -p "$RUNNER_TEMP/rpms/SOURCES"
           git archive --format=tar.gz --prefix="jdns-$version/" HEAD > "$RUNNER_TEMP/rpms/SOURCES/jdns-$version.tar.gz"
           dnf -y builddep "$spec"

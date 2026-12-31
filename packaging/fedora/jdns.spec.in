@@ -1,7 +1,7 @@
 # Initial Fedora update candidate. Keep the existing Qt 5 subpackages while
 # introducing Qt 6. Coordinate the SONAME transition with the maintainer.
 Name:           jdns
-Version:        3.1.4
+Version:        @JDNS_VERSION@
 Release:        1%{?dist}
 Summary:        Asynchronous DNS and multicast DNS library
 License:        MIT
@@ -90,7 +90,7 @@ Qt 6-specific CMake and pkg-config metadata for QJDns.
 %build
 # The primary build supplies the shared C core, Qt 6 wrapper and API docs.
 %cmake -G Ninja \
-    -DBUILD_SHARED_LIBS=ON -DBUILD_QJDNS=ON -DMULTI_QT=ON \
+    -DJDNS_VERSION=%{version} -DBUILD_SHARED_LIBS=ON -DBUILD_QJDNS=ON -DMULTI_QT=ON \
     -DJDNS_QT_MAJOR_VERSION=6 -DJDNS_BUILD_TESTS=ON -DBUILD_JDNS_TOOL=OFF \
     -DDOC_INSTALL_DIR=%{_docdir}/jdns
 %cmake_build
@@ -102,7 +102,7 @@ cmake --build %{_vpath_builddir} --target doc
 cmake -S . -B build-qt5 -G Ninja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_INSTALL_PREFIX=%{_prefix} -DCMAKE_INSTALL_LIBDIR=%{_lib} \
-    -DBUILD_SHARED_LIBS=ON -DBUILD_QJDNS=ON -DMULTI_QT=ON \
+    -DJDNS_VERSION=%{version} -DBUILD_SHARED_LIBS=ON -DBUILD_QJDNS=ON -DMULTI_QT=ON \
     -DJDNS_QT_MAJOR_VERSION=5 -DJDNS_BUILD_TESTS=ON -DBUILD_JDNS_TOOL=ON
 cmake --build build-qt5 %{?_smp_mflags}
 
@@ -160,5 +160,5 @@ ctest --test-dir build-qt5 --output-on-failure --timeout 120
 %{_libdir}/pkgconfig/qjdns-qt6.pc
 
 %changelog
-* Sat Dec 12 2026 JDNS maintainers <rion4ik@gmail.com> - 3.1.4-1
-- Prepare the ABI 3 update and Qt 6 packages.
+* Thu Dec 31 2026 JDNS maintainers <rion4ik@gmail.com> - @JDNS_VERSION@-1
+- Build JDNS from the selected upstream revision.

@@ -1,5 +1,16 @@
 # Distribution packaging
 
+Generate the Fedora spec from the same version as the SDK:
+
+```sh
+version=$(cmake -P cmake/modules/JDnsVersion.cmake) &&
+    sed "s/@JDNS_VERSION@/$version/g" packaging/fedora/jdns.spec.in > jdns.spec
+```
+
+For a candidate, pass `-DJDNS_VERSION=X.Y.Z` before `-P`. Both Qt builds
+use the generated RPM version. The PPA packaging path is documented in
+[debian/README.md](../debian/README.md).
+
 The RPM spec and distribution CI are preparation for Debian and Fedora
 packaging, not a claim that JDNS 3 has been accepted into their archives.
 

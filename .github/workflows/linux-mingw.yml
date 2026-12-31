@@ -43,6 +43,8 @@ jobs:
           mingw64-gcc-c++ ${{ matrix.qt-package }}
 
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -50,6 +52,7 @@ jobs:
 
       - name: Configure Windows libraries, CLI and test executables
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           cmake -S . -B build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE=/usr/share/mingw/toolchain-mingw64.cmake \
             -DCMAKE_BUILD_TYPE=Release \

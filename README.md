@@ -75,6 +75,19 @@ cmake -S . -B build -DBUILD_QJDNS=ON -DJDNS_QT_MAJOR_VERSION=6
 cmake --build build --parallel
 ```
 
+CMake resolves the SDK version in this order:
+
+1. An explicit `-DJDNS_VERSION=X.Y.Z` (also accepts `vX.Y.Z`).
+2. A single version in an untracked `.version` supplied by the packager.
+3. The expanded `.archive-version` from `git archive`.
+4. The nearest reachable release tag `vX.Y.Z`, including lightweight tags.
+
+The tracked archive template is ignored in a checkout. For a shallow clone
+without a reachable tag, supply the version explicitly or fetch history.
+CMake never fetches it. Rerun CMake after tagging. The resolved version
+is recorded in `build/jdns-version.txt`. Packaging tools can query it
+without configuring a build using `cmake -P cmake/modules/JDnsVersion.cmake`.
+
 Set `JDNS_QT_MAJOR_VERSION=5` for Qt 5. Set `BUILD_QJDNS=OFF` to build
 only the C library, `BUILD_JDNS_TOOL=OFF` to omit the example CLI, or
 `BUILD_SHARED_LIBS=ON` to build shared libraries (static is the default).

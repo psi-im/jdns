@@ -4,8 +4,6 @@ on:
   create:
   push:
     branches: [master]
-    paths:
-      - CMakeLists.txt
 
 permissions:
   contents: write
@@ -16,34 +14,35 @@ concurrency:
 
 jobs:
   validate:
+    permissions:
+      contents: read
     if: >-
       github.repository == 'psi-im/jdns' &&
       ((github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Release JDNS ')) ||
        (github.event_name == 'create' && github.event.ref_type == 'branch' && startsWith(github.event.ref, 'release/')))
     runs-on: ubuntu-24.04
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ steps.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate release version
         id: version
         shell: bash
         run: |
           set -euo pipefail
-          version=$(python3 - <<'PY'
-          import pathlib
-          import re
-          cmake = pathlib.Path("CMakeLists.txt").read_text()
-          match = re.search(r"project\(\s*jdns\s+VERSION\s+(\d+\.\d+\.\d+)", cmake)
-          if not match:
-              raise SystemExit("Could not find JDNS project version")
-          print(match.group(1))
-          PY
-          )
+          # Release builds precede tag creation. Use the requested version
+          # explicitly for every SDK, including shallow checkouts.
           subject=$(git log -1 --format=%s)
+          if [[ "$GITHUB_EVENT_NAME" == create ]]; then
+            version=${GITHUB_REF_NAME#release/v}
+          else
+            version=${subject#Release JDNS }
+          fi
+          [[ "$version" =~ ^3[.][0-9]+[.][0-9]+$ ]] || exit 1
           if [[ "$GITHUB_EVENT_NAME" == create ]]; then
             test "$GITHUB_REF_NAME" = "release/v$version"
             test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -53,10 +52,17 @@ jobs:
               test "$(git rev-list -n1 "v$version")" = "$GITHUB_SHA"
             fi
           elif [[ "$subject" != "Release JDNS $version" ]]; then
-            echo "::error::Release commit title must match CMake project version: Release JDNS $version"
+            echo "::error::Expected release commit title: Release JDNS $version"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Prepare the pre-tag SDK version
+        id: prepare
+        uses: Ri0n/ci-toolkit/actions/prepare-version@4f6783e10077dc3595c7a4d3de017b6e2be91a0b
+        with:
+          version: ${{ steps.version.outputs.version }}
+      - name: Check the generated version with JDNS
+        run: test "$(cmake -P cmake/modules/JDnsVersion.cmake)" = "${{ steps.version.outputs.version }}"
 
 
   linux-sdk:
@@ -78,7 +84,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build ${{ matrix.package }}
       - name: Build, test and install SDK
         run: |
-          cmake -S . -B build -G Ninja \
+          cmake -S . -B build -G Ninja -DJDNS_VERSION=${{ needs.validate.outputs.version }} \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/stage" \
             -DBUILD_QJDNS=ON -DJDNS_BUILD_TESTS=ON \
             -DBUILD_JDNS_TOOL=OFF -DJDNS_QT_MAJOR_VERSION=${{ matrix.qt }}
@@ -118,7 +124,7 @@ jobs:
       - name: Build, test and install SDK
         shell: pwsh
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/stage" -DBUILD_QJDNS=ON -DJDNS_BUILD_TESTS=ON -DBUILD_JDNS_TOOL=OFF -DJDNS_QT_MAJOR_VERSION=${{ matrix.major }}
+          cmake -S . -B build -G Ninja -DJDNS_VERSION=${{ needs.validate.outputs.version }} -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/stage" -DBUILD_QJDNS=ON -DJDNS_BUILD_TESTS=ON -DBUILD_JDNS_TOOL=OFF -DJDNS_QT_MAJOR_VERSION=${{ matrix.major }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build --parallel 3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -161,7 +167,7 @@ jobs:
           set -euo pipefail
           qt_cmake=$(find "$QT_ROOT_DIR" -type f -name qt-cmake -print -quit)
           test -n "$qt_cmake"
-          "$qt_cmake" -S . -B build -G Ninja \
+          "$qt_cmake" -S . -B build -G Ninja -DJDNS_VERSION=${{ needs.validate.outputs.version }} \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/stage" \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DANDROID_PLATFORM=android-28 \
             -DBUILD_QJDNS=ON -DBUILD_JDNS_TOOL=OFF -DJDNS_QT_MAJOR_VERSION=6 -DMULTI_QT=OFF
@@ -197,7 +203,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S . -B build -G Ninja \
+          cmake -S . -B build -G Ninja -DJDNS_VERSION=${{ needs.validate.outputs.version }} \
             -DCMAKE_TOOLCHAIN_FILE=/usr/share/mingw/toolchain-mingw64.cmake \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/stage" \
             -DBUILD_QJDNS=ON -DBUILD_JDNS_TOOL=OFF \
