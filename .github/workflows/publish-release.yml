@@ -124,8 +124,11 @@ jobs:
       - name: Build, test and install SDK
         shell: pwsh
         run: |
-          cmake -S . -B build -G Ninja -DJDNS_VERSION=${{ needs.validate.outputs.version }} -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/stage" -DBUILD_QJDNS=ON -DJDNS_BUILD_TESTS=ON -DBUILD_JDNS_TOOL=OFF -DJDNS_QT_MAJOR_VERSION=${{ matrix.major }}
+          cmake -S . -B build -G Ninja "-DJDNS_VERSION=${{ needs.validate.outputs.version }}" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$PWD/stage" -DBUILD_QJDNS=ON -DJDNS_BUILD_TESTS=ON -DBUILD_JDNS_TOOL=OFF -DJDNS_QT_MAJOR_VERSION=${{ matrix.major }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Content -Raw build/jdns-version.txt).Trim() -ne "${{ needs.validate.outputs.version }}") {
+            throw "Configured JDNS version does not match the release"
+          }
           cmake --build build --parallel 3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build --output-on-failure --timeout 90
